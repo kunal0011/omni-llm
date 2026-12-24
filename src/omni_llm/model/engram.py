@@ -478,9 +478,15 @@ class EngramMemoryModule(nn.Module):
         )
 
         record_grads = self.training and torch.is_grad_enabled()
+        anchor = torch.zeros(
+            (),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+            requires_grad=record_grads,
+        )
         chunks = [
             HostOffloadedEmbeddingFn.apply(
-                hidden_states,
+                anchor,
                 hash_indices[t],
                 self.master_tables[t],
                 self.sparse_grad_queues[t] if record_grads else None,
@@ -531,6 +537,4 @@ class EngramMemoryModule(nn.Module):
                     f"Shape mismatch for {key!r}: expected {tuple(expected_shape)}, "
                     f"got {tuple(src.shape)}"
                 )
-            self.master_tables[t] = (
-                src.detach().to(device="cpu", dtype=self.master_dtype).contiguous()
-            )
+            self.master_tables[t].copy_(src.detach().to(device="cpu"))

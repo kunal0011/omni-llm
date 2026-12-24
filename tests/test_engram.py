@@ -197,8 +197,10 @@ def test_fp32_master_persists_tiny_adagrad_updates() -> None:
         assert t.dtype == torch.bfloat16
         assert t.device.type == "cpu"
 
+    orig_ptrs = [tbl.data_ptr() for tbl in module.master_tables]
     module.master_tables[0].zero_()
     module.load_bf16_tables(exported)
+    assert [tbl.data_ptr() for tbl in module.master_tables] == orig_ptrs
     assert module.master_tables[0].dtype == torch.float32
     assert torch.allclose(module.master_tables[0][5], torch.ones(cfg.engram_dim), atol=1e-2)
 
@@ -294,3 +296,23 @@ def test_engram_backward_accumulates_sparse_queues_and_steps_adagrad() -> None:
     # Active rows changed, queues drained.
     assert all(len(q) == 0 for q in module.sparse_grad_queues)
     assert any(not torch.equal(t, b) for t, b in zip(module.master_tables, before_tables))
+
+
+def test_sparse_grad_queues_populate_when_hidden_requires_grad_false() -> None:
+    torch.manual_seed(17)
+    cfg = _tiny_engram_config(engram_master_dtype="fp32")
+    module = EngramMemoryModule(cfg, layer_idx=0)
+    module.train()
+
+    with torch.no_grad():
+        module.beta.fill_(0.5)
+
+    h = torch.randn(2, 6, cfg.hidden_size, requires_grad=False)
+    ids = torch.randint(0, cfg.vocab_size, (2, 6))
+    out = module(h, ids)
+    assert out.requires_grad
+    out.pow(2).mean().backward()
+
+    assert h.grad is None
+    assert all(len(q) == 1 for q in module.sparse_grad_queues)
+    assert all(q[0][1].dtype == torch.float32 and torch.isfinite(q[0][1]).all() for q in module.sparse_grad_queues)
