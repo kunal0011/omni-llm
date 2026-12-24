@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from transformers import PretrainedConfig
+from transformers import GenerationConfig, PretrainedConfig
 
 DEFAULT_ENGRAM_PRIME_START = 2_500_009
 
@@ -139,7 +139,17 @@ def _generate_hash_multipliers(count: int) -> list[int]:
 
 
 class OmniConfig(PretrainedConfig):
-    """Configuration class for Omni-LLM looped MoE + host-offloaded Engram models."""
+    """Configuration class for Omni-LLM looped MoE + host-offloaded Engram models.
+
+    Note on ``top_k``:
+        ``top_k`` denotes the MoE routing top-k experts per token (not sampling
+        top-k). It is kept in ``to_dict()`` so ``save_pretrained``/``from_pretrained``
+        round-trip faithfully, excluded from ``_get_generation_parameters()`` for
+        ``transformers>=5`` save validation, and excluded by
+        :meth:`default_generation_config`. Because ``GenerationConfig.from_model_config``
+        reads ``to_dict()`` directly, ``OmniForCausalLM`` should initialize its
+        ``generation_config`` via :meth:`default_generation_config`.
+    """
 
     model_type = "omni_llm"
 
@@ -253,6 +263,13 @@ class OmniConfig(PretrainedConfig):
         params = dict(get_gen())
         params.pop("top_k", None)
         return params
+
+    def default_generation_config(self) -> GenerationConfig:
+        """Build a clean ``GenerationConfig`` without leaking MoE routing ``top_k``."""
+        config_dict = {
+            k: v for k, v in self.to_dict().items() if v is not None and k not in ("top_k", "_from_model_config")
+        }
+        return GenerationConfig.from_dict(config_dict, return_unused_kwargs=False, _from_model_config=True)
 
     def _validate(self) -> None:
         if self.num_prelude_layers < 0 or self.num_coda_layers < 0 or self.num_core_layers < 1:
@@ -402,8 +419,14 @@ class OmniConfig(PretrainedConfig):
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError(f"Expected mapping in YAML config {path}, got {type(raw).__name__}")
-        model_dict = raw.get("model", raw)
-        if not isinstance(model_dict, dict):
-            raise ValueError(f"Expected mapping under 'model' in {path}")
-        filtered = {k: v for k, v in model_dict.items() if k in _MODEL_FIELDS}
+        if "model" in raw:
+            model_dict = raw["model"]
+            if not isinstance(model_dict, dict):
+                raise ValueError(f"Expected mapping under 'model' in {path}")
+            unknown = sorted(set(model_dict.keys()) - set(_MODEL_FIELDS))
+            if unknown:
+                raise ValueError(f"Unknown keys under 'model' in {path}: {', '.join(unknown)}")
+            filtered = model_dict
+        else:
+            filtered = {k: v for k, v in raw.items() if k in _MODEL_FIELDS}
         return cls(**filtered)

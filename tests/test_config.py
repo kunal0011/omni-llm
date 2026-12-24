@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from transformers import GenerationConfig
+
 from omni_llm.model.configuration_omni import OmniConfig, generate_engram_primes
 
 CONFIGS_DIR = Path(__file__).resolve().parent.parent / "configs"
@@ -140,3 +142,21 @@ def test_stage_configs_parse() -> None:
         assert isinstance(raw, dict)
         assert "stage" in raw
         assert "model_config" in raw
+
+
+def test_from_yaml_rejects_unknown_model_keys(tmp_path: Path) -> None:
+    raw = yaml.safe_load((CONFIGS_DIR / "tiny.yaml").read_text())
+    raw["model"]["sliding_window"] = 32
+    bad_yaml = tmp_path / "bad_tiny.yaml"
+    bad_yaml.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="sliding_window"):
+        OmniConfig.from_yaml(bad_yaml)
+
+
+def test_default_generation_config_excludes_moe_top_k() -> None:
+    cfg = OmniConfig.from_yaml(CONFIGS_DIR / "tiny.yaml")
+    assert cfg.top_k == 2
+    gc = cfg.default_generation_config()
+    assert gc.top_k == GenerationConfig().top_k
+
