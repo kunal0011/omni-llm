@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+import time
 from typing import Any
 
 import torch
@@ -11,7 +12,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from omni_llm.model.modeling_omni import OmniCausalLMOutput, OmniForCausalLM
-from omni_llm.training.checkpoint import save_atomic_checkpoint
+from omni_llm.training.checkpoint import save_atomic_checkpoint, sync_checkpoint
 from omni_llm.training.optim import build_gpu_optimizer
 from omni_llm.training.pretrain import _build_engram_optimizer, _get_model_device
 from omni_llm.training.verifiers import verify_math_reward, verify_tool_reward
@@ -112,6 +113,8 @@ def run_grpo(
     save_every: int | None = None,
     keep_last: int = 2,
     tokenizer: Any = None,
+    max_wall_minutes: float | None = None,
+    drive_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run Stage 3b verifiable GRPO with deterministic math and tool/MCP rewards.
 
@@ -140,10 +143,17 @@ def run_grpo(
     last_ckpt_path: str | None = None
     last_saved_step: int | None = None
     stopped_reason = "completed"
+    wall_start = time.monotonic()
 
     prompt_iter = iter(prompts_iter)
     step = 0
     while step < total_steps:
+        if (
+            max_wall_minutes is not None
+            and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0
+        ):
+            stopped_reason = "max_wall_minutes"
+            break
         try:
             prompt = next(prompt_iter)
         except StopIteration:
@@ -282,6 +292,8 @@ def run_grpo(
                 save_engram_master=True,
                 keep_last=keep_last,
             )
+            if drive_dir is not None:
+                sync_checkpoint(saved, drive_dir=drive_dir)
             last_ckpt_path = str(saved)
             last_saved_step = step
 
@@ -305,6 +317,8 @@ def run_grpo(
             save_engram_master=True,
             keep_last=keep_last,
         )
+        if drive_dir is not None:
+            sync_checkpoint(saved, drive_dir=drive_dir)
         last_ckpt_path = str(saved)
 
     return {

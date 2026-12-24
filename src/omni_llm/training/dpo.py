@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+import time
 from typing import Any
 
 import torch
@@ -11,7 +12,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from omni_llm.model.modeling_omni import OmniCausalLMOutput, OmniForCausalLM
-from omni_llm.training.checkpoint import save_atomic_checkpoint
+from omni_llm.training.checkpoint import save_atomic_checkpoint, sync_checkpoint
 from omni_llm.training.optim import build_gpu_optimizer
 from omni_llm.training.pretrain import _build_engram_optimizer, _get_model_device
 
@@ -146,6 +147,8 @@ def run_dpo(
     max_grad_norm: float = 1.0,
     save_every: int | None = None,
     keep_last: int = 2,
+    max_wall_minutes: float | None = None,
+    drive_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run Stage 3a DPO using precomputed CPU-cached reference logprobs (no second model copy)."""
     out_path = Path(output_dir)
@@ -205,10 +208,18 @@ def run_dpo(
     reward_margin_history: list[float] = []
     last_ckpt_path: str | None = None
     last_saved_step: int | None = None
+    stopped_reason = "completed"
+    wall_start = time.monotonic()
     step = 0
 
     model.train()
     for norm_cpu, ref_c_cpu, ref_r_cpu in cached_pairs:
+        if (
+            max_wall_minutes is not None
+            and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0
+        ):
+            stopped_reason = "max_wall_minutes"
+            break
         norm = _move_pair_to_device(norm_cpu, device=device)
         ref_c = ref_c_cpu.to(device=device)
         ref_r = ref_r_cpu.to(device=device)
@@ -266,6 +277,8 @@ def run_dpo(
                 save_engram_master=True,
                 keep_last=keep_last,
             )
+            if drive_dir is not None:
+                sync_checkpoint(saved, drive_dir=drive_dir)
             last_ckpt_path = str(saved)
             last_saved_step = step
 
@@ -286,9 +299,12 @@ def run_dpo(
             save_engram_master=True,
             keep_last=keep_last,
         )
+        if drive_dir is not None:
+            sync_checkpoint(saved, drive_dir=drive_dir)
         last_ckpt_path = str(saved)
 
-    stopped_reason = "completed" if step >= total_steps else "data_exhausted"
+    if stopped_reason != "max_wall_minutes":
+        stopped_reason = "completed" if step >= total_steps else "data_exhausted"
     return {
         "step": step,
         "steps_run": step,
