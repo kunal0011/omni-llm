@@ -359,3 +359,73 @@ def test_to_bfloat16_preserves_cpu_fp32_engram_and_router_dtypes() -> None:
         out = model(input_ids=input_ids, num_loops=3)
     assert out.logits.dtype == torch.bfloat16
     assert torch.isfinite(out.logits).all()
+
+
+def test_forward_rejects_early_exit_with_kv_cache() -> None:
+    torch.manual_seed(7)
+    cfg = _make_tiny_config()
+    model = OmniForCausalLM(cfg)
+    model.eval()
+    input_ids = torch.randint(0, cfg.vocab_size, (1, 6))
+    cache = LogicalKVCache(cfg.logical_layer_count(3))
+
+    with pytest.raises(ValueError, match="early exit.*LogicalKVCache"):
+        model(input_ids=input_ids, num_loops=3, use_cache=True, early_exit_threshold=0.5)
+
+    with pytest.raises(ValueError, match="early exit.*LogicalKVCache"):
+        model(
+            input_ids=input_ids,
+            num_loops=3,
+            past_key_values=cache,
+            use_cache=False,
+            early_exit_threshold=0.5,
+        )
+
+    cfg_ee = _make_tiny_config(enable_early_exit=True, early_exit_threshold=0.0)
+    model_ee = OmniForCausalLM(cfg_ee)
+    model_ee.eval()
+    with pytest.raises(ValueError, match="early exit.*LogicalKVCache"):
+        model_ee(input_ids=input_ids, num_loops=3, use_cache=True)
+
+
+def test_core_layer_engram_kv_cache_isolation_across_loops() -> None:
+    torch.manual_seed(8)
+    cfg = _make_tiny_config(
+        engram_layers=[1],  # core layer (prelude=1, core=[1, 2], coda=3)
+        sliding_window_size=8,
+        max_position_embeddings=64,
+    )
+    model = OmniForCausalLM(cfg)
+    _activate_all_branches(model, seed=99)
+    model.eval()
+
+    prefill_len = 6
+    decode_steps = 6
+    full_ids = torch.randint(0, cfg.vocab_size, (2, prefill_len + decode_steps))
+
+    with torch.no_grad():
+        full_out = model(input_ids=full_ids, num_loops=3, use_cache=False)
+
+        cache = LogicalKVCache(cfg.logical_layer_count(3))
+        prefill_out = model(
+            input_ids=full_ids[:, :prefill_len],
+            num_loops=3,
+            past_key_values=cache,
+            use_cache=True,
+        )
+        assert torch.allclose(prefill_out.logits, full_out.logits[:, :prefill_len, :], atol=1e-4)
+
+        # Logical indices for physical core layer 1 across 3 loop passes: 1, 3, 5.
+        assert set(cache._engram_state.keys()) == {1, 3, 5}
+        assert not torch.allclose(cache._engram_state[1][1], cache._engram_state[3][1], atol=1e-5)
+
+        step_logits = []
+        for step in range(decode_steps):
+            tok = full_ids[:, prefill_len + step : prefill_len + step + 1]
+            out_step = model(input_ids=tok, num_loops=3, past_key_values=cache, use_cache=True)
+            step_logits.append(out_step.logits)
+
+        decoded_tail = torch.cat(step_logits, dim=1)
+        assert torch.allclose(decoded_tail, full_out.logits[:, prefill_len:, :], atol=1e-4), (
+            f"Max diff: {(decoded_tail - full_out.logits[:, prefill_len:, :]).abs().max().item()}"
+        )

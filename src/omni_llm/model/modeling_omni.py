@@ -74,6 +74,7 @@ class OmniDecoderLayer(nn.Module):
         hidden_states: Tensor,
         input_ids: Tensor,
         kv_cache: LogicalKVCache,
+        cache_idx: int,
         is_fresh_seq: bool,
     ) -> Tensor:
         engram = self.engram
@@ -90,7 +91,7 @@ class OmniDecoderLayer(nn.Module):
             prev_ids: Tensor | None = None
             prev_u: Tensor | None = None
         else:
-            prev_ids, prev_u = cache_state.get(self.layer_idx, (None, None))
+            prev_ids, prev_u = cache_state.get(cache_idx, (None, None))
 
         q_len = input_ids.shape[1]
         max_order = max(engram.orders)
@@ -155,7 +156,7 @@ class OmniDecoderLayer(nn.Module):
 
         next_prev_ids = full_ids[:, -(max_order - 1) :].detach() if max_order > 1 else None
         next_prev_u = u_cat[:, -(engram.conv_kernel - 1) :].detach() if engram.conv_kernel > 1 else None
-        cache_state[self.layer_idx] = (next_prev_ids, next_prev_u)
+        cache_state[cache_idx] = (next_prev_ids, next_prev_u)
 
         return hidden_states + engram.beta.to(conv_out.dtype) * conv_out
 
@@ -190,7 +191,7 @@ class OmniDecoderLayer(nn.Module):
                 )
             if kv_cache is not None:
                 hidden_states = self._run_engram_with_cache(
-                    hidden_states, input_ids, kv_cache, is_fresh_seq
+                    hidden_states, input_ids, kv_cache, cache_idx, is_fresh_seq
                 )
             else:
                 hidden_states = self.engram(hidden_states, input_ids)
@@ -330,6 +331,17 @@ class OmniForCausalLM(PreTrainedModel, GenerationMixin):
         if not (1 <= loops <= self.config.max_loops):
             raise ValueError(f"num_loops ({loops}) must be in [1, max_loops={self.config.max_loops}]")
 
+        threshold = (
+            early_exit_threshold
+            if early_exit_threshold is not None
+            else (self.config.early_exit_threshold if self.config.enable_early_exit else None)
+        )
+        if threshold is not None and (use_cache or past_key_values is not None):
+            raise ValueError(
+                "Dynamic early exit (early_exit_threshold is set) cannot be combined with "
+                "LogicalKVCache (use_cache=True or past_key_values provided)."
+            )
+
         expected_logical = self.config.logical_layer_count(loops)
         if use_cache and past_key_values is None:
             past_key_values = LogicalKVCache(expected_logical)
@@ -340,11 +352,6 @@ class OmniForCausalLM(PreTrainedModel, GenerationMixin):
             )
 
         position_offset = 0 if past_key_values is None else past_key_values.seq_len(0)
-        threshold = (
-            early_exit_threshold
-            if early_exit_threshold is not None
-            else (self.config.early_exit_threshold if self.config.enable_early_exit else None)
-        )
 
         hidden_states = self.embed_tokens(input_ids)
         total_z_loss = hidden_states.new_zeros((), dtype=torch.float32)
