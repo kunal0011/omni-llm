@@ -11,7 +11,7 @@ import torch
 
 from omni_llm.model.configuration_omni import OmniConfig
 from omni_llm.model.modeling_omni import OmniForCausalLM
-from omni_llm.training.checkpoint import find_latest_checkpoint
+from omni_llm.training.checkpoint import find_latest_checkpoint, load_checkpoint
 from omni_llm.training.optim import (
     build_gpu_optimizer,
     get_cosine_lr,
@@ -171,9 +171,28 @@ def test_pretrain_runs_and_decreases_loss_with_resume(tmp_path: Path) -> None:
     assert all(math.isfinite(x) for x in res1["loss_history"])
     assert res1["tokens_per_sec"] > 0.0
     assert res1["projected_cu"] > 0.0
+    assert res1["cu_cap"] == 500.0
+    assert res1["within_budget"] is (res1["projected_cu"] <= res1["cu_cap"])
+    assert res1["fallback_steps"] == []
 
     ckpt_2 = find_latest_checkpoint(out_dir)
     assert ckpt_2 is not None and ckpt_2.name == "ckpt_step_2"
+
+    # Verify steps 0->2 updated both buffers and capture exact step-2 snapshots from ckpt_step_2.
+    step2_probe = _make_tiny_model(seed=123)
+    load_checkpoint(ckpt_2, model=step2_probe, prefer_fp32_master=True)
+    step2_bias = [layer.mlp.expert_bias.detach().clone() for layer in step2_probe.layers]
+    step2_engram = [
+        tbl.detach().clone()
+        for mod in step2_probe.engram_modules()
+        for tbl in mod.master_tables
+    ]
+    assert any(
+        not torch.equal(cur, prev) for cur, prev in zip(step2_bias, init_bias)
+    ), "Expected router expert_bias to update during steps 0->2"
+    assert any(
+        not torch.equal(cur, prev) for cur, prev in zip(step2_engram, init_engram)
+    ), "Expected Engram fp32 master tables to update during steps 0->2"
 
     # Resume into a fresh model and stream from checkpoint step 2 -> step 4.
     model_resumed = _make_tiny_model(seed=999)
@@ -199,13 +218,13 @@ def test_pretrain_runs_and_decreases_loss_with_resume(tmp_path: Path) -> None:
     full_losses = res1["loss_history"] + res2["loss_history"]
     assert full_losses[-1] < full_losses[0], f"Expected loss decrease, got {full_losses}"
 
-    # Router expert_bias must have updated on at least one layer.
+    # Router expert_bias must have updated specifically during resumed steps 2->4.
     assert any(
         not torch.equal(layer.mlp.expert_bias, prev)
-        for layer, prev in zip(model_resumed.layers, init_bias)
-    ), "Expected router expert_bias to update after optimizer steps"
+        for layer, prev in zip(model_resumed.layers, step2_bias)
+    ), "Expected router expert_bias to update after resumed optimizer steps 2->4"
 
-    # Host fp32 Engram master tables must have updated.
+    # Host fp32 Engram master tables must have updated specifically during resumed steps 2->4.
     cur_engram = [
         tbl.detach()
         for mod in model_resumed.engram_modules()
@@ -213,8 +232,8 @@ def test_pretrain_runs_and_decreases_loss_with_resume(tmp_path: Path) -> None:
     ]
     assert cur_engram, "Expected Engram modules in tiny model"
     assert any(
-        not torch.equal(cur, prev) for cur, prev in zip(cur_engram, init_engram)
-    ), "Expected Engram fp32 master tables to update during pretraining"
+        not torch.equal(cur, prev) for cur, prev in zip(cur_engram, step2_engram)
+    ), "Expected Engram fp32 master tables to update during resumed steps 2->4"
 
 
 def test_sft_masks_non_assistant_labels_and_decreases_loss(tmp_path: Path) -> None:
@@ -301,3 +320,80 @@ def test_max_wall_minutes_triggers_clean_checkpoint(tmp_path: Path) -> None:
     assert res_sft["stopped_reason"] == "max_wall_minutes"
     assert res_sft["steps_run"] == 0
     assert find_latest_checkpoint(sft_dir) is not None
+
+
+def test_smoke_benchmark_cu_cap_and_enforce(tmp_path: Path) -> None:
+    model = _make_tiny_model(seed=31)
+    fixed_ids = torch.randint(0, model.config.vocab_size, (1, 8))
+    stream = _ResumableSyntheticStream([{"input_ids": fixed_ids, "labels": fixed_ids.clone()}])
+
+    # Tiny cap with large target_tokens forces over-budget projection.
+    over_cfg = {
+        "learning_rate": 1e-3,
+        "engram_lr": 1e-2,
+        "target_tokens": 10**12,
+        "compute_units_per_hour": 11.7,
+        "cu_cap": 500.0,
+    }
+    res = run_pretrain(
+        model=model,
+        train_iter=stream,
+        config=over_cfg,
+        output_dir=tmp_path / "cu_flag",
+        max_steps=1,
+        smoke_benchmark=True,
+    )
+    assert res["cu_cap"] == 500.0
+    assert res["within_budget"] is False
+    assert len(res["fallback_steps"]) == 4
+
+    with pytest.raises(RuntimeError, match=r"projected|Projected") as exc_info:
+        run_pretrain(
+            model=model,
+            train_iter=stream,
+            config={**over_cfg, "enforce_cu_cap": True},
+            output_dir=tmp_path / "cu_enforce",
+            max_steps=1,
+            smoke_benchmark=True,
+        )
+    msg = str(exc_info.value)
+    assert "500.00 CU" in msg
+    assert "CU" in msg
+
+
+def test_partial_grad_accum_rescales_engram_gradients(tmp_path: Path) -> None:
+    batch = {"input_ids": torch.randint(0, 512, (2, 12))}
+    batch["labels"] = batch["input_ids"].clone()
+
+    def _run_once(grad_accum_steps: int, subdir: str) -> list[torch.Tensor]:
+        model = _make_tiny_model(seed=77)
+        with torch.no_grad():
+            for mod in model.engram_modules():
+                mod.beta.fill_(0.5)
+        # Single-batch list exhausts after 1 microbatch.
+        single_batch = [{k: v.clone() for k, v in batch.items()}]
+        res = run_pretrain(
+            model=model,
+            train_iter=single_batch,
+            config={
+                "learning_rate": 1e-3,
+                "engram_lr": 5e-2,
+                "grad_accum_steps": grad_accum_steps,
+                "warmup_ratio": 0.0,
+            },
+            output_dir=tmp_path / subdir,
+            max_steps=2,
+        )
+        assert res["stopped_reason"] == "data_exhausted"
+        assert res["step"] == 1
+        return [
+            tbl.detach().clone()
+            for mod in model.engram_modules()
+            for tbl in mod.master_tables
+        ]
+
+    tables_full = _run_once(grad_accum_steps=1, subdir="accum_1")
+    tables_partial = _run_once(grad_accum_steps=3, subdir="accum_3")
+    assert tables_full and len(tables_full) == len(tables_partial)
+    for t_full, t_partial in zip(tables_full, tables_partial):
+        assert torch.allclose(t_full, t_partial, atol=1e-6, rtol=1e-5)

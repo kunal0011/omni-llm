@@ -29,6 +29,13 @@ from omni_llm.training.optim import (
 
 # Default Colab H100 80GB Compute Unit consumption rate (CU/hr) for smoke projections.
 DEFAULT_H100_CU_PER_HOUR = 11.7
+DEFAULT_CU_CAP = 500.0
+CU_BUDGET_FALLBACK_STEPS: tuple[str, ...] = (
+    "Run Stage 3b GRPO rollouts at num_loops=2 (or reduce group size G from 8 to 4) and/or reduce Stage 3b prompt count from 15k to 8k.",
+    "Shorten the Stage 1 3x loop curriculum tail (e.g., 20% 1x / 40% 2x / 40% 3x).",
+    "Reduce Stage 1 CPT token budget from 5.0B to 3.0B (preserving the 50/30/20 data mix).",
+    "Add fused/grouped-GEMM MoE dispatch (torch.compile or Triton kernel) before reducing Engram table size.",
+)
 
 
 def _resolve_cfg(config: dict[str, Any], key: str, default: Any = None) -> Any:
@@ -370,6 +377,10 @@ def _run_training_loop(
             for param in model.parameters():
                 if param.grad is not None:
                     param.grad.mul_(scale)
+            for mod in model.engram_modules():
+                for queue in mod.sparse_grad_queues:
+                    for q_idx, (indices, grad) in enumerate(queue):
+                        queue[q_idx] = (indices, grad * scale)
 
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
 
@@ -446,13 +457,25 @@ def _run_training_loop(
 
     if smoke_benchmark:
         cu_per_hour = float(_resolve_cfg(config, "compute_units_per_hour", DEFAULT_H100_CU_PER_HOUR))
+        cu_cap = float(_resolve_cfg(config, "cu_cap", DEFAULT_CU_CAP))
         target_tokens = int(_resolve_cfg(config, "target_tokens", max(tokens_processed, 1)))
         tokens_per_sec = float(tokens_processed) / elapsed_seconds
         projected_hours = (float(target_tokens) / max(tokens_per_sec, 1e-9)) / 3600.0
+        projected_cu = projected_hours * cu_per_hour
+        within_budget = projected_cu <= cu_cap
+        fallback_steps = [] if within_budget else list(CU_BUDGET_FALLBACK_STEPS)
         result["tokens_per_sec"] = tokens_per_sec
         result["compute_units_per_hour"] = cu_per_hour
+        result["cu_cap"] = cu_cap
         result["projected_hours"] = projected_hours
-        result["projected_cu"] = projected_hours * cu_per_hour
+        result["projected_cu"] = projected_cu
+        result["within_budget"] = within_budget
+        result["fallback_steps"] = fallback_steps
+        if bool(_resolve_cfg(config, "enforce_cu_cap", False)) and not within_budget:
+            raise RuntimeError(
+                f"Projected compute ({projected_cu:.2f} CU) exceeds cu_cap ({cu_cap:.2f} CU). "
+                f"Apply spec §3 fallback ladder: {'; '.join(fallback_steps)}"
+            )
 
     return result
 
