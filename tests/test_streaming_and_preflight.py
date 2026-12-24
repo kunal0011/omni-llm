@@ -343,3 +343,74 @@ def test_mixed_streaming_loader_deterministic_resume() -> None:
     for orig, res in zip(expected, got):
         assert torch.equal(orig["input_ids"], res["input_ids"])
         assert torch.equal(orig["labels"], res["labels"])
+
+
+def test_reiteration_resets_doc_index_and_preserves_holdout_split() -> None:
+    tok = _WordTokenizer(eos_token_id=2)
+    rows = [{"text": f"FW_DOC_{i:04d}"} for i in range(15)]
+    fw_spec = DatasetSourceSpec(
+        name="HuggingFaceFW/fineweb-edu",
+        config="sample-10BT",
+        split="train",
+        column="text",
+        weight=1.0,
+        stage="pretrain",
+        license="ODC-By-1.0",
+        holdout_docs=10,
+    )
+
+    train_stream = PackedSequenceStream(
+        source=lambda: iter(rows),
+        tokenizer=tok,
+        seq_len=2,
+        spec=fw_spec,
+        split_mode="train",
+        cycle=False,
+    )
+    first_train = [tok.decode([b["input_ids"][0].item()]) for b in train_stream]
+    post_exhaust_state = train_stream.state_dict()
+    assert post_exhaust_state["doc_index"] == 15
+
+    second_train = [tok.decode([b["input_ids"][0].item()]) for b in train_stream]
+    expected_train = [f"FW_DOC_{i:04d}" for i in range(10, 15)]
+    assert first_train == expected_train
+    assert second_train == expected_train
+
+    eval_stream = PackedSequenceStream(
+        source=lambda: iter(rows),
+        tokenizer=tok,
+        seq_len=2,
+        spec=fw_spec,
+        split_mode="eval",
+        cycle=False,
+    )
+    first_eval = [tok.decode([b["input_ids"][0].item()]) for b in eval_stream]
+    second_eval = [tok.decode([b["input_ids"][0].item()]) for b in eval_stream]
+    expected_eval = [f"FW_DOC_{i:04d}" for i in range(10)]
+    assert first_eval == expected_eval
+    assert second_eval == expected_eval
+
+
+def test_tool_spec_name_without_is_tool_flag_requires_dataset_size_hint() -> None:
+    tok = _WordTokenizer(eos_token_id=2)
+    tool_spec = DatasetSourceSpec(
+        name="NousResearch/hermes-function-calling-v1",
+        config=None,
+        split="train",
+        column="conversations",
+        weight=0.07,
+        stage="sft",
+        license="Apache 2.0",
+        is_tool=False,
+        holdout_count=500,
+        dataset_size_hint=None,
+    )
+
+    with pytest.raises(ValueError, match="dataset_size_hint"):
+        PackedSequenceStream(
+            source=lambda: iter([]),
+            tokenizer=tok,
+            seq_len=16,
+            spec=tool_spec,
+        )
+

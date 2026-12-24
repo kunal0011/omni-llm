@@ -361,7 +361,8 @@ class PackedSequenceStream(IterableDataset):
 
         self.column = column if column is not None else (spec.column if spec is not None else "text")
         self.holdout_docs = holdout_docs if holdout_docs is not None else (spec.holdout_docs if spec is not None else 0)
-        self.is_tool = is_tool if is_tool is not None else (spec.is_tool if spec is not None else False)
+        base_is_tool = is_tool if is_tool is not None else (spec.is_tool if spec is not None else False)
+        self.is_tool = bool(base_is_tool or (spec is not None and _is_tool_dataset_name(spec.name)))
         self.tool_holdout_count = (
             tool_holdout_count if tool_holdout_count is not None else (spec.holdout_count if spec is not None else 0)
         )
@@ -386,6 +387,7 @@ class PackedSequenceStream(IterableDataset):
         self._source_epoch: int = 0
         self._rng = random.Random(seed)
         self._resume_skip: int = 0
+        self._resumed: bool = False
 
     def _open_source(self) -> Iterator[dict[str, Any]]:
         if self.source is not None:
@@ -403,7 +405,7 @@ class PackedSequenceStream(IterableDataset):
             if row_source is not None and row_source in self.exclude_sources:
                 return None
 
-        if self.is_tool or (self.spec is not None and _is_tool_dataset_name(self.spec.name)):
+        if self.is_tool:
             dataset_name = self.spec.name if self.spec is not None else "hermes-function-calling-v1"
             rec = normalize_tool_record(dataset_name, row)
             if rec is None:
@@ -488,8 +490,17 @@ class PackedSequenceStream(IterableDataset):
             _deserialize_rng_state(self._rng, state["rng_state"])
         # On the next __iter__, skip already-consumed raw rows so _doc_index matches identically.
         self._resume_skip = self._doc_index
+        self._resumed = True
 
     def __iter__(self) -> Iterator[dict[str, torch.Tensor]]:
+        if self._resumed:
+            self._resumed = False
+        else:
+            self._doc_index = 0
+            self._buf_input_ids.clear()
+            self._buf_labels.clear()
+            self._resume_skip = 0
+
         # First emit any complete sequences already buffered from a resumed state.
         while len(self._buf_input_ids) >= self.seq_len:
             chunk_ids = self._buf_input_ids[: self.seq_len]
