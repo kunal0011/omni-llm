@@ -213,6 +213,50 @@ def test_loop_ablation_reports_all_three_counts() -> None:
         assert entry["ppl"] == pytest.approx(expected_ppl, rel=1e-6, abs=1e-6)
 
 
+def test_loop_ablation_warmup_and_single_eval_toggle() -> None:
+    model = _make_tiny_model(seed=19)
+    model.train()
+
+    eval_batches = [
+        torch.randint(0, model.config.vocab_size, (2, 8)),
+        torch.randint(0, model.config.vocab_size, (2, 12)),
+    ]
+
+    forward_calls: list[int | None] = []
+    orig_forward = model.forward
+
+    def _counting_forward(*args, **kwargs):
+        forward_calls.append(kwargs.get("num_loops"))
+        return orig_forward(*args, **kwargs)
+
+    train_calls: list[bool] = []
+    orig_train = model.train
+
+    def _counting_train(mode: bool = True):
+        train_calls.append(mode)
+        return orig_train(mode)
+
+    model.forward = _counting_forward  # type: ignore[method-assign]
+    model.train = _counting_train  # type: ignore[method-assign]
+    try:
+        results = run_loop_ablation(model, eval_batches, loop_counts=(1, 2, 3))
+    finally:
+        model.forward = orig_forward  # type: ignore[method-assign]
+        model.train = orig_train  # type: ignore[method-assign]
+
+    assert model.training is True
+    assert set(results.keys()) == {1, 2, 3}
+    # 1 warmup + 2 eval batches = 3 forward calls per loop count.
+    assert forward_calls == [1, 1, 1, 2, 2, 2, 3, 3, 3]
+    # model.eval() (train(False)) once on entry and model.train(True) once in finally.
+    assert train_calls == [False, True]
+
+    # Error path still restores model.training.
+    with pytest.raises(ValueError):
+        run_loop_ablation(model, [torch.randint(0, model.config.vocab_size, (1, 1))])
+    assert model.training is True
+
+
 def test_base_and_instruct_gates_pass_and_fail_thresholds() -> None:
     # Base gate: passing case.
     base_ok = check_base_gate(
