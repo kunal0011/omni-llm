@@ -86,14 +86,23 @@ class PairedSparseMoE(nn.Module):
         )
         self.register_buffer(
             "_expert_counts",
-            torch.zeros(self.num_bias_slots, self.num_experts, dtype=torch.float32),
+            torch.zeros(self.num_bias_slots, self.num_experts, dtype=torch.int64),
             persistent=False,
         )
         self.register_buffer(
             "_token_counts",
-            torch.zeros(self.num_bias_slots, dtype=torch.float32),
+            torch.zeros(self.num_bias_slots, dtype=torch.int64),
             persistent=False,
         )
+
+    def _apply(self, fn, recurse: bool = True):  # type: ignore[override]
+        prev_bias = self.expert_bias
+        super()._apply(fn, recurse=recurse)
+        # Keep expert_bias pinned in fp32 across floating-point .to(dtype=...) casts
+        # while still honoring any device transfer performed by fn.
+        if self.expert_bias.dtype != torch.float32:
+            self.expert_bias = prev_bias.to(device=self.expert_bias.device, dtype=torch.float32)
+        return self
 
     def _resolve_bias_slot(self, loop_idx: int) -> int:
         if not self.is_core:
@@ -145,7 +154,7 @@ class PairedSparseMoE(nn.Module):
                     minlength=self.num_experts,
                 ).to(self._expert_counts.dtype)
                 self._expert_counts[slot].add_(counts)
-                self._token_counts[slot].add_(float(num_tokens))
+                self._token_counts[slot].add_(int(num_tokens))
 
         out = torch.zeros_like(flat_x)
         for expert_idx in range(self.num_experts):
@@ -164,11 +173,12 @@ class PairedSparseMoE(nn.Module):
 
         with torch.no_grad():
             for slot in range(self.num_bias_slots):
-                tokens = self._token_counts[slot]
-                if tokens.item() <= 0.0:
+                token_count = int(self._token_counts[slot].item())
+                if token_count <= 0:
                     continue
 
-                counts = self._expert_counts[slot]
+                tokens = torch.tensor(token_count, dtype=torch.float32, device=self.expert_bias.device)
+                counts = self._expert_counts[slot].to(torch.float32)
                 if self.routing_mode == "paired":
                     half = self.num_experts // 2
                     target_load = 1.0 / float(half)

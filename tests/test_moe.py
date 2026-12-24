@@ -196,3 +196,53 @@ def test_global_routing_ablation_mode() -> None:
     moe.update_expert_bias(gamma=1e-2)
     assert torch.equal(moe.expert_bias[0], before[0])
     assert torch.equal(moe.expert_bias[1], before[1])
+
+
+def test_bf16_cast_preserves_fp32_bias_and_int64_counters() -> None:
+    torch.manual_seed(5)
+    cfg = _make_config(num_experts=8, hidden_size=16, max_loops=3, router_bias_gamma=1e-3)
+    moe = PairedSparseMoE(cfg, layer_idx=1)
+
+    # Set non-trivial fp32 bias near 0.5 where bf16 rounding would stall +/-1e-3 updates.
+    init_bias = torch.full((cfg.num_experts,), 0.501, dtype=torch.float32)
+    with torch.no_grad():
+        moe.router.weight.zero_()
+        moe.router.weight[0, 0] = 10.0  # force expert 0 overloaded in Group A
+        moe.router.weight[4, 0] = 10.0  # force expert 4 overloaded in Group B
+        moe.expert_bias[1].copy_(init_bias)
+
+    moe.to(dtype=torch.bfloat16)
+
+    assert moe.router.weight.dtype == torch.bfloat16
+    assert moe.expert_bias.dtype == torch.float32
+    assert moe._expert_counts.dtype == torch.int64
+    assert moe._token_counts.dtype == torch.int64
+    assert "expert_bias" in moe.state_dict()
+    assert torch.allclose(moe.expert_bias[1], init_bias, atol=0.0)
+
+    # Run repeated batches totaling > 256 tokens (where bf16 counters would stall at 256).
+    x = torch.ones(4, 16, cfg.hidden_size, dtype=torch.bfloat16)
+    num_batches = 5  # 5 * 64 = 320 tokens
+    expected_tokens = num_batches * 64
+    for _ in range(num_batches):
+        out, z_loss = moe(x, loop_idx=1)
+        assert out.dtype == torch.bfloat16
+        assert z_loss.dtype == torch.float32
+
+    assert moe._token_counts[1].item() == expected_tokens
+    assert moe._expert_counts[1, 0].item() == expected_tokens
+    assert moe._expert_counts[1, 4].item() == expected_tokens
+    assert moe._expert_counts[1, 1:4].sum().item() == 0
+    assert moe._expert_counts[1, 5:8].sum().item() == 0
+
+    moe.update_expert_bias()
+
+    expected_signs = torch.tensor([-1.0, 1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0], dtype=torch.float32)
+    expected_bias = init_bias + cfg.router_bias_gamma * expected_signs
+    assert moe.expert_bias.dtype == torch.float32
+    assert torch.equal(moe.expert_bias[1], expected_bias)
+    assert torch.equal(moe.expert_bias[0], torch.zeros(cfg.num_experts, dtype=torch.float32))
+    assert torch.equal(moe.expert_bias[2], torch.zeros(cfg.num_experts, dtype=torch.float32))
+    assert moe._token_counts[1].item() == 0
+    assert moe._expert_counts[1].sum().item() == 0
+
