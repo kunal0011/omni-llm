@@ -36,6 +36,18 @@ _FORBIDDEN_FILENAMES = (
     "engram_master_fp32.pt",
 )
 
+RESERVED_RELEASE_FILES: frozenset[str] = frozenset(
+    (
+        *STANDALONE_MODEL_FILES,
+        "config.json",
+        "model.safetensors",
+        "engram_tables.safetensors",
+        "generation_config.json",
+        "LICENSE",
+        "README.md",
+    )
+)
+
 
 def _rewrite_model_imports_to_relative(source: str, filename: str) -> str:
     """Rewrite ``from omni_llm.model.<mod> import`` statements to sibling-relative imports."""
@@ -310,7 +322,11 @@ def package_hf_repo(
         if not tok_src.is_dir():
             raise FileNotFoundError(f"Tokenizer directory not found: {tok_src}")
         for entry in tok_src.iterdir():
-            if not entry.is_file() or _is_ignored_release_file(entry.name):
+            if (
+                not entry.is_file()
+                or entry.name in RESERVED_RELEASE_FILES
+                or _is_ignored_release_file(entry.name)
+            ):
                 continue
             shutil.copy2(entry, out / entry.name)
 

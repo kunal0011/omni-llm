@@ -13,6 +13,7 @@ from safetensors.torch import load_file
 
 from omni_llm.data.templates import NON_THINKING_CHAT_TEMPLATE
 from omni_llm.export.export_mlx import (
+    _is_quantizable_backbone_tensor,
     dequantize_engram_int8,
     export_mlx_bundle,
     quantize_engram_int8,
@@ -77,9 +78,11 @@ def test_package_hf_repo_contains_required_artifacts_and_no_optim_state(
     (tok_dir / "tokenizer_config.json").write_text(
         json.dumps({"eos_token": "<|im_end|>"}), encoding="utf-8"
     )
-    # Seed decoy training files inside output_dir and tokenizer_dir to prove exclusion.
+    # Seed decoy training files and reserved release artifacts inside tokenizer_dir to prove exclusion.
     (tok_dir / "optimizer_gpu.pt").write_bytes(b"should-not-copy")
     (tok_dir / "engram_master_fp32.pt").write_bytes(b"should-not-copy")
+    (tok_dir / "config.json").write_text('{"decoy": true}\n', encoding="utf-8")
+    (tok_dir / "model.safetensors").write_bytes(b"corrupt-decoy-weights")
 
     out_dir = tmp_path / "hf_release"
     result = package_hf_repo(
@@ -112,8 +115,9 @@ def test_package_hf_repo_contains_required_artifacts_and_no_optim_state(
     assert not any(n.startswith("optimizer_") and n.endswith(".pt") for n in names)
     assert "engram_master_fp32.pt" not in names
 
-    # config.json carries auto_map for trust_remote_code=True.
+    # config.json carries auto_map for trust_remote_code=True (not overwritten by decoy tokenizer_dir file).
     config_data = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert "decoy" not in config_data
     assert config_data["auto_map"]["AutoConfig"] == "configuration_omni.OmniConfig"
     assert config_data["auto_map"]["AutoModelForCausalLM"] == "modeling_omni.OmniForCausalLM"
 
@@ -211,6 +215,24 @@ def test_engram_int8_quantization_roundtrip_error_bounded() -> None:
     row_max = tensor.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
     max_rel_err = ((recon - tensor).abs() / row_max).max().item()
     assert max_rel_err < 0.02, f"Max relative error {max_rel_err:.4%} exceeded 2%"
+
+
+def test_mlx_backbone_quantization_eligibility() -> None:
+    assert _is_quantizable_backbone_tensor("layers.0.self_attn.q_proj.weight", (128, 64))
+    assert _is_quantizable_backbone_tensor("layers.0.mlp.experts.0.gate_proj.weight", (256, 128))
+    assert _is_quantizable_backbone_tensor("embed_tokens.weight", (512, 64))
+
+    assert not _is_quantizable_backbone_tensor("loop_embed", (3, 64))
+    assert not _is_quantizable_backbone_tensor("loop_gate", (3, 12))
+    assert not _is_quantizable_backbone_tensor("layers.0.mlp.expert_bias", (3, 64))
+    assert not _is_quantizable_backbone_tensor("layers.0.mlp.router.weight", (16, 64))
+    assert not _is_quantizable_backbone_tensor("exit_gate.weight", (3, 64))
+    assert not _is_quantizable_backbone_tensor("layers.0.engram.beta", (1, 64))
+    assert not _is_quantizable_backbone_tensor("layers.0.engram.canonical_id", (512, 64))
+    assert not _is_quantizable_backbone_tensor("layers.0.input_layernorm.weight", (64, 64))
+    assert not _is_quantizable_backbone_tensor("norm.weight", (64, 64))
+    assert not _is_quantizable_backbone_tensor("layers.0.self_attn.q_proj.weight", (128, 32))
+    assert not _is_quantizable_backbone_tensor("layers.0.self_attn.q_proj.bias", (128, 64))
 
 
 def test_export_mlx_bundle_writes_manifest_and_quantized_engram(tmp_path: Path) -> None:

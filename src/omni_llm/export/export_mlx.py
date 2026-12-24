@@ -76,6 +76,37 @@ def dequantize_engram_int8(q: Tensor, scales: Tensor) -> Tensor:
     ).contiguous()
 
 
+_NON_QUANTIZABLE_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "loop_embed",
+        "loop_gate",
+        "expert_bias",
+        "router",
+        "exit_gate",
+        "beta",
+        "canonical_id",
+        "norm",
+    }
+)
+
+
+def _is_quantizable_backbone_tensor(
+    name: str,
+    shape: tuple[int, ...],
+    group_size: int = 64,
+) -> bool:
+    """Return True only for 2D ``*.weight`` linear/embedding tensors safe for MLX quantization."""
+    if not name.endswith(".weight"):
+        return False
+    if len(shape) != 2 or shape[-1] % group_size != 0:
+        return False
+    parts = name.split(".")
+    for part in parts:
+        if part in _NON_QUANTIZABLE_SEGMENTS or "norm" in part:
+            return False
+    return True
+
+
 def _try_quantize_mlx_backbone(ckpt_dir: Path, output_dir: Path, bits: int) -> dict[str, Any]:
     """Lazily invoke ``mlx.core`` weight quantization only when MLX is installed."""
     try:
@@ -99,9 +130,9 @@ def _try_quantize_mlx_backbone(ckpt_dir: Path, output_dir: Path, bits: int) -> d
     quantized_weights: dict[str, Any] = {}
     quant_group_size = 64
     for name, arr in raw_weights.items():
-        if arr.ndim == 2 and arr.shape[-1] % quant_group_size == 0:
+        if _is_quantizable_backbone_tensor(name, tuple(arr.shape), group_size=quant_group_size):
             w_q, scales, biases = mx.quantize(arr, group_size=quant_group_size, bits=bits)
-            stem = name[:-7] if name.endswith(".weight") else name
+            stem = name[:-7]
             quantized_weights[f"{stem}.weight"] = w_q
             quantized_weights[f"{stem}.scales"] = scales
             quantized_weights[f"{stem}.biases"] = biases
