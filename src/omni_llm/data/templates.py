@@ -69,9 +69,28 @@ NON_THINKING_CHAT_TEMPLATE: str = (
     "{%- if content or not loop.first %}"
     "{{- '\\n' }}"
     "{%- endif %}"
+    "{%- if tc_args is string %}"
+    "{%- set args_s = tc_args | trim %}"
+    "{%- if args_s.startswith('{') and args_s.endswith('}') %}"
+    "{{- '<tool_call>\\n{\"arguments\": ' }}"
+    "{{- args_s }}"
+    "{{- ', \"name\": ' }}"
+    "{{- tc_name | tojson }}"
+    "{{- '}\\n</tool_call>' }}"
+    "{%- elif not args_s %}"
+    "{{- '<tool_call>\\n' }}"
+    "{{- {'name': tc_name, 'arguments': {}} | tojson }}"
+    "{{- '\\n</tool_call>' }}"
+    "{%- else %}"
     "{{- '<tool_call>\\n' }}"
     "{{- {'name': tc_name, 'arguments': tc_args} | tojson }}"
     "{{- '\\n</tool_call>' }}"
+    "{%- endif %}"
+    "{%- else %}"
+    "{{- '<tool_call>\\n' }}"
+    "{{- {'name': tc_name, 'arguments': tc_args} | tojson }}"
+    "{{- '\\n</tool_call>' }}"
+    "{%- endif %}"
     "{%- endfor %}"
     "{{- '<|im_end|>\\n' }}"
     "{%- elif message['role'] == 'tool' %}"
@@ -89,8 +108,19 @@ NON_THINKING_CHAT_TEMPLATE: str = (
 )
 
 
-def _normalize_tool_call_payload(tc: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a tool call dict into {'name': str, 'arguments': Any}."""
+def _htmlsafe_json_dumps(obj: Any) -> str:
+    """Serialize JSON identically to Jinja2's default ``tojson`` filter (htmlsafe_json_dumps)."""
+    return (
+        json.dumps(obj, ensure_ascii=True, sort_keys=True)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("'", "\\u0027")
+    )
+
+
+def _format_tool_call_json(tc: dict[str, Any]) -> str:
+    """Format a tool call JSON body identically to ``NON_THINKING_CHAT_TEMPLATE``."""
     if isinstance(tc.get("function"), dict):
         fn = tc["function"]
         name = str(fn["name"])
@@ -100,22 +130,18 @@ def _normalize_tool_call_payload(tc: dict[str, Any]) -> dict[str, Any]:
         raw_args = tc.get("arguments", {})
 
     if isinstance(raw_args, str):
-        stripped = raw_args.strip()
-        if stripped:
-            try:
-                args: Any = json.loads(stripped)
-            except json.JSONDecodeError:
-                args = stripped
-        else:
-            args = {}
-    else:
-        args = raw_args
+        args_s = raw_args.strip()
+        if args_s.startswith("{") and args_s.endswith("}"):
+            return f'{{"arguments": {args_s}, "name": {_htmlsafe_json_dumps(name)}}}'
+        if not args_s:
+            return _htmlsafe_json_dumps({"name": name, "arguments": {}})
+        return _htmlsafe_json_dumps({"name": name, "arguments": raw_args})
 
-    return {"name": name, "arguments": args}
+    return _htmlsafe_json_dumps({"name": name, "arguments": raw_args})
 
 
 def _render_tools_system_content(base_content: str, tools: list[dict[str, Any]]) -> str:
-    tool_lines = "\n".join(json.dumps(t, ensure_ascii=False, sort_keys=True) for t in tools)
+    tool_lines = "\n".join(_htmlsafe_json_dumps(t) for t in tools)
     prefix = f"{base_content}\n\n" if base_content else ""
     return (
         f"{prefix}# Tools\n\n"
@@ -135,8 +161,7 @@ def _render_assistant_completion(message: dict[str, Any]) -> str:
     if content:
         parts.append(str(content))
     for tc in message.get("tool_calls") or []:
-        payload = _normalize_tool_call_payload(tc)
-        parts.append(f"{TOOL_CALL_OPEN}\n{json.dumps(payload, ensure_ascii=False, sort_keys=True)}\n{TOOL_CALL_CLOSE}")
+        parts.append(f"{TOOL_CALL_OPEN}\n{_format_tool_call_json(tc)}\n{TOOL_CALL_CLOSE}")
     return "\n".join(parts)
 
 

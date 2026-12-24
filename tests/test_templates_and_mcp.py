@@ -420,3 +420,215 @@ def test_normalize_tool_record_handles_all_three_schemas() -> None:
     # Unknown dataset raises ValueError
     with pytest.raises(ValueError):
         normalize_tool_record("unknown/dataset", {})
+
+
+def test_hermes_parallel_tool_response_blocks_preserved() -> None:
+    row = {
+        "id": "h-parallel",
+        "conversations": [
+            {"from": "human", "value": "Fetch two items."},
+            {
+                "from": "gpt",
+                "value": (
+                    '<tool_call>\n{"name": "f", "arguments": {"i": 1}}\n</tool_call>\n'
+                    '<tool_call>\n{"name": "f", "arguments": {"i": 2}}\n</tool_call>'
+                ),
+            },
+            {
+                "from": "tool",
+                "value": (
+                    '<tool_response>\n{"r":1}\n</tool_response>\n'
+                    '<tool_response>\n{"r":2}\n</tool_response>'
+                ),
+            },
+            {"from": "gpt", "value": "Done."},
+        ],
+    }
+    rec = normalize_tool_record("NousResearch/hermes-function-calling-v1", row)
+    assert rec is not None
+    tool_msg = next(m for m in rec["messages"] if m["role"] == "tool")
+    assert '{"r":1}' in tool_msg["content"]
+    assert '{"r":2}' in tool_msg["content"]
+    assert "<tool_response>" not in tool_msg["content"]
+    assert "</tool_response>" not in tool_msg["content"]
+
+
+def test_jinja2_python_parity_unicode_punctuation_and_json_string_args() -> None:
+    from jinja2.sandbox import SandboxedEnvironment
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search",
+                "description": "Search User's café <x> & more",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                },
+            },
+        }
+    ]
+    messages = [
+        {"role": "system", "content": "Help the user."},
+        {"role": "user", "content": "Find User's café <x> & y"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "name": "search",
+                    "arguments": {"query": "User's café <x> & y"},
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "search",
+                        "arguments": '{"query": "User\'s café <x> & y"}',
+                    },
+                },
+                {
+                    "name": "search",
+                    "arguments": "",
+                },
+            ],
+        },
+        {"role": "tool", "content": '{"hits": 1}'},
+        {"role": "assistant", "content": "Found 1 result."},
+    ]
+
+    py_out = format_chat_example(messages, tools=tools)
+    env = SandboxedEnvironment()
+    j2_out = env.from_string(NON_THINKING_CHAT_TEMPLATE).render(
+        messages=messages,
+        tools=tools,
+        add_generation_prompt=False,
+    )
+    assert j2_out == py_out
+    assert "&lt;" not in j2_out
+    assert "&gt;" not in j2_out
+    assert "&amp;" not in j2_out
+
+    # Ensure every emitted <tool_call> block parses cleanly as valid JSON with dict arguments.
+    blocks = re.findall(r"<tool_call>\n(.*?)\n</tool_call>", py_out, flags=re.DOTALL)
+    # First <tool_call> is the placeholder schema inside the system prompt.
+    call_blocks = blocks[1:]
+    assert len(call_blocks) == 3
+    for blk in call_blocks:
+        parsed = json.loads(blk)
+        assert parsed["name"] == "search"
+        assert isinstance(parsed["arguments"], dict)
+    assert call_blocks[0] and json.loads(call_blocks[0])["arguments"]["query"] == "User's café <x> & y"
+    assert json.loads(call_blocks[1])["arguments"]["query"] == "User's café <x> & y"
+    assert json.loads(call_blocks[2])["arguments"] == {}
+
+
+def test_mcp_resource_and_auto_preserve_abstention() -> None:
+    abstain_example = {
+        "id": "glaive:abstain_1",
+        "messages": [
+            {"role": "system", "content": "Use tools only when required."},
+            {"role": "user", "content": "Tell me a short poem."},
+            {"role": "assistant", "content": "Leaves fall gently down."},
+        ],
+        "tools": SAMPLE_TOOLS,
+        "expected_calls": [],
+        "should_abstain": True,
+    }
+
+    res_out = augment_to_mcp_or_skill(abstain_example, random.Random(3), mode="mcp_resource")
+    assert res_out["should_abstain"] is True
+    assert res_out["expected_calls"] == []
+    assert res_out["augmentation"] == "none"
+    assert len(res_out["messages"]) == len(abstain_example["messages"])
+
+    for seed in range(25):
+        auto_out = augment_to_mcp_or_skill(abstain_example, random.Random(seed), mode="auto")
+        assert auto_out["should_abstain"] is True
+        assert auto_out["expected_calls"] == []
+        assert all(m["role"] != "tool" for m in auto_out["messages"])
+
+
+def test_skill_route_preserves_uniform_tool_schema_style() -> None:
+    # OpenAPI input -> read_skill wrapped in {"type": "function", "function": ...}
+    openapi_example = {
+        "id": "hermes:openapi_1",
+        "messages": [
+            {"role": "system", "content": "Helpful."},
+            {"role": "user", "content": "Weather in Berlin?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"name": "get_weather", "arguments": {"city": "Berlin"}}],
+            },
+            {"role": "tool", "content": '{"temp_c": 14}'},
+            {"role": "assistant", "content": "14C."},
+        ],
+        "tools": SAMPLE_TOOLS,
+        "expected_calls": [{"name": "get_weather", "arguments": {"city": "Berlin"}}],
+        "should_abstain": False,
+    }
+    openapi_out = augment_to_mcp_or_skill(openapi_example, random.Random(1), mode="skill_route")
+    assert len(openapi_out["tools"]) == 2
+    assert all(set(t.keys()) == {"type", "function"} for t in openapi_out["tools"])
+    assert any(t["function"]["name"] == "read_skill" for t in openapi_out["tools"])
+
+    # Flat MCP input -> read_skill uses flat {"name", "description", "inputSchema"}
+    mcp_example = {
+        "id": "hermes:mcp_1",
+        "messages": [
+            {"role": "system", "content": "Helpful."},
+            {"role": "user", "content": "Weather in Berlin?"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"name": "mcp__weather__get_weather", "arguments": {"city": "Berlin"}}],
+            },
+            {"role": "tool", "content": '{"temp_c": 14}'},
+            {"role": "assistant", "content": "14C."},
+        ],
+        "tools": [
+            {
+                "name": "mcp__weather__get_weather",
+                "description": "Fetch weather.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            }
+        ],
+        "expected_calls": [{"name": "mcp__weather__get_weather", "arguments": {"city": "Berlin"}}],
+        "should_abstain": False,
+    }
+    mcp_out = augment_to_mcp_or_skill(mcp_example, random.Random(2), mode="skill_route")
+    assert len(mcp_out["tools"]) == 2
+    assert all(set(t.keys()) == {"name", "description", "inputSchema"} for t in mcp_out["tools"])
+    assert any(t["name"] == "read_skill" for t in mcp_out["tools"])
+
+
+def test_glaive_functioncall_parses_with_trailing_braces() -> None:
+    row = {
+        "system": (
+            "SYSTEM: You are a helpful assistant with access to the following functions. Use them if required -\n"
+            + json.dumps(
+                {
+                    "name": "f",
+                    "description": "Do f.",
+                    "parameters": {"type": "object", "properties": {}, "required": []},
+                }
+            )
+        ),
+        "chat": (
+            "USER: Run f.\n\n"
+            'ASSISTANT: <functioncall> {"name":"f","arguments":{}} note {x} <|endoftext|>'
+        ),
+    }
+    rec = normalize_tool_record("glaiveai/glaive-function-calling-v2", row)
+    assert rec is not None
+    assert rec["expected_calls"] == [{"name": "f", "arguments": {}}]
+    assert rec["should_abstain"] is False
+    assistant_msg = next(m for m in rec["messages"] if m["role"] == "assistant")
+    assert assistant_msg["tool_calls"] == [{"name": "f", "arguments": {}}]
+    assert assistant_msg["content"] == "note {x}"

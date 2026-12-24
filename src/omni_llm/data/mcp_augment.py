@@ -31,7 +31,7 @@ _TOOLS_BLOCK_RE = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.DOTALL | re.IGNOR
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
 _TOOL_RESPONSE_BLOCK_RE = re.compile(r"<tool_response>\s*(.*?)\s*</tool_response>", re.DOTALL | re.IGNORECASE)
 _GLAIVE_TURN_RE = re.compile(r"(?:^|\n)(USER|ASSISTANT|FUNCTION RESPONSE):\s*")
-_GLAIVE_FC_RE = re.compile(r"<functioncall>\s*(\{.*\})", re.DOTALL)
+_GLAIVE_FC_TAG_RE = re.compile(r"<functioncall>\s*")
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_]+")
 
 _ROLE_MAP = {
@@ -188,10 +188,12 @@ def _parse_hermes_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
 
 
 def _strip_tool_response_wrapper(text: str) -> str:
-    match = _TOOL_RESPONSE_BLOCK_RE.search(text)
-    if match:
-        return match.group(1).strip()
-    return text.strip()
+    matches = _TOOL_RESPONSE_BLOCK_RE.findall(text)
+    if not matches:
+        return text.strip()
+    if len(matches) == 1:
+        return matches[0].strip()
+    return "\n".join(m.strip() for m in matches if m.strip())
 
 
 def _parse_ast_call_args(call_node: ast.Call) -> dict[str, Any] | None:
@@ -238,19 +240,54 @@ def _parse_toolace_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
     return stripped, []
 
 
+def _extract_balanced_brace_span(text: str, start: int) -> int | None:
+    """Return exclusive end index of the balanced brace object starting at ``start``."""
+    if start >= len(text) or text[start] != "{":
+        return None
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return None
+
+
 def _parse_glaive_function_call(text: str) -> tuple[str, list[dict[str, Any]]]:
     cleaned = text.replace("<|endoftext|>", "").strip()
-    match = _GLAIVE_FC_RE.search(cleaned)
+    match = _GLAIVE_FC_TAG_RE.search(cleaned)
     if not match:
         return cleaned, []
 
-    raw_blob = match.group(1).strip()
+    obj_start = match.end()
+    if obj_start >= len(cleaned) or cleaned[obj_start] != "{":
+        return cleaned, []
+
     parsed: Any = None
+    obj_end: int | None = None
     try:
-        parsed = json.loads(raw_blob)
+        parsed, obj_end = json.JSONDecoder().raw_decode(cleaned, obj_start)
     except json.JSONDecodeError:
+        obj_end = _extract_balanced_brace_span(cleaned, obj_start)
+        if obj_end is None:
+            return cleaned, []
         try:
-            parsed = ast.literal_eval(raw_blob)
+            parsed = ast.literal_eval(cleaned[obj_start:obj_end])
         except (SyntaxError, ValueError):
             return cleaned, []
 
@@ -258,7 +295,7 @@ def _parse_glaive_function_call(text: str) -> tuple[str, list[dict[str, Any]]]:
     if tc is None:
         return cleaned, []
 
-    prose = (cleaned[: match.start()] + cleaned[match.end() :]).strip()
+    prose = (cleaned[: match.start()] + cleaned[obj_end:]).strip()
     return prose, [tc]
 
 
@@ -550,6 +587,10 @@ def _apply_mcp_tool_namespacing(ex: dict[str, Any], rng: random.Random) -> dict[
 
 
 def _apply_mcp_resource_pattern(ex: dict[str, Any], rng: random.Random) -> dict[str, Any]:
+    if ex.get("should_abstain") or not (ex.get("expected_calls") or []):
+        ex["augmentation"] = "none"
+        return ex
+
     messages = ex.get("messages") or []
     first_user_idx = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
     if first_user_idx is None:
@@ -642,17 +683,30 @@ def _apply_skill_routing(ex: dict[str, Any]) -> dict[str, Any]:
             target_required = [str(r) for r in schema.get("required") or []]
             break
 
-    read_skill_schema = {
-        "name": "read_skill",
-        "description": "Load progressive-disclosure instructions for a named skill before calling its tools.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string", "description": "Skill identifier to load."},
-            },
-            "required": ["name"],
+    uses_openapi = any(isinstance(t.get("function"), dict) for t in tools)
+    read_skill_params = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Skill identifier to load."},
         },
+        "required": ["name"],
     }
+    read_skill_desc = "Load progressive-disclosure instructions for a named skill before calling its tools."
+    if uses_openapi:
+        read_skill_schema: dict[str, Any] = {
+            "type": "function",
+            "function": {
+                "name": "read_skill",
+                "description": read_skill_desc,
+                "parameters": read_skill_params,
+            },
+        }
+    else:
+        read_skill_schema = {
+            "name": "read_skill",
+            "description": read_skill_desc,
+            "inputSchema": read_skill_params,
+        }
     if not any(_extract_tool_meta(t)[0] == "read_skill" for t in tools):
         tools.append(read_skill_schema)
     ex["tools"] = tools
