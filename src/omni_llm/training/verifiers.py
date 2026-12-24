@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
@@ -18,15 +19,33 @@ from omni_llm.data.templates import TOOL_CALL_CLOSE, TOOL_CALL_OPEN
 
 _BOXED_COMMANDS: tuple[str, ...] = (r"\boxed{", r"\fbox{")
 _HASH_ANSWER_RE = re.compile(r"####\s*([^\n]+)")
-_SAFE_EXPR_CHARS_RE = re.compile(r"^[0-9a-zA-Z+\-*/(). ,^_]+$")
-_POWER_OP_RE = re.compile(r"(?:\*\*|\^)\s*\(?\s*([0-9]+)")
+_SAFE_EXPR_CHARS_RE = re.compile(r"^[0-9a-zA-Z+\-*/(). ,^]+$")
+_STRAY_DOT_RE = re.compile(r"(?<!\d)\.(?!\d)")
 _NUMBER_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}\b)")
 _SIMPLE_FRAC_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*/\s*([+-]?\d+(?:\.\d+)?)\s*$")
 _PLAIN_NUMBER_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
 
 _MAX_EXPR_LEN = 256
 _MAX_BRACE_DEPTH = 32
+_MAX_EXPONENT_ABS = 20.0
 _SYMPY_TIMEOUT_SECONDS = 1
+
+_SAFE_SYMPY_CALLABLES: frozenset[str] = frozenset(
+    {
+        "sqrt",
+        "Rational",
+        "Integer",
+        "Float",
+        "sin",
+        "cos",
+        "tan",
+        "log",
+        "ln",
+        "exp",
+        "abs",
+        "Abs",
+    }
+)
 
 _SAFE_SYMPY_LOCALS: dict[str, Any] = {
     "sqrt": sympy.sqrt,
@@ -217,6 +236,77 @@ def _normalize_math_text(value: str) -> str:
     return s
 
 
+def _contains_pow_node(node: ast.AST) -> bool:
+    return any(isinstance(child, ast.BinOp) and isinstance(child.op, ast.Pow) for child in ast.walk(node))
+
+
+def _extract_numeric_constant(node: ast.AST) -> float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        val = float(node.value)
+        return val if math.isfinite(val) else None
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, (int, float))
+        and not isinstance(node.operand.value, bool)
+    ):
+        val = float(node.operand.value)
+        if isinstance(node.op, ast.USub):
+            val = -val
+        return val if math.isfinite(val) else None
+    return None
+
+
+def _is_safe_sympy_ast(expr_str: str) -> bool:
+    """Strictly validate a converted math expression AST before passing to ``sympy.sympify``."""
+    try:
+        tree = ast.parse(expr_str, mode="eval")
+    except SyntaxError:
+        return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expression):
+            continue
+        if isinstance(node, ast.BinOp):
+            if not isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
+                return False
+            if isinstance(node.op, ast.Pow):
+                if _contains_pow_node(node.left) or _contains_pow_node(node.right):
+                    return False
+                exp_val = _extract_numeric_constant(node.right)
+                if exp_val is None or abs(exp_val) > _MAX_EXPONENT_ABS:
+                    return False
+            continue
+        if isinstance(node, ast.UnaryOp):
+            if not isinstance(node.op, (ast.UAdd, ast.USub)):
+                return False
+            continue
+        if isinstance(node, ast.Constant):
+            if not isinstance(node.value, (int, float)) or isinstance(node.value, bool):
+                return False
+            continue
+        if isinstance(node, ast.Name):
+            if "_" in node.id:
+                return False
+            if len(node.id) != 1 and node.id not in _SAFE_SYMPY_LOCALS:
+                return False
+            continue
+        if isinstance(node, ast.Call):
+            if (
+                not isinstance(node.func, ast.Name)
+                or node.func.id not in _SAFE_SYMPY_CALLABLES
+                or node.keywords
+            ):
+                return False
+            continue
+        if isinstance(node, (ast.Load, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.UAdd, ast.USub)):
+            continue
+        return False
+
+    return True
+
+
 def _latex_to_sympy_str(value: str) -> str | None:
     s = _normalize_math_text(value)
     if not s or len(s) > _MAX_EXPR_LEN:
@@ -235,14 +325,12 @@ def _latex_to_sympy_str(value: str) -> str | None:
     s = s.strip()
     if not s or len(s) > _MAX_EXPR_LEN:
         return None
+    if "_" in s or _STRAY_DOT_RE.search(s):
+        return None
     if not _SAFE_EXPR_CHARS_RE.match(s):
         return None
-    # Guard against catastrophic exponentiation (e.g., 9**9**9 or **100000).
-    if s.count("**") >= 2:
+    if not _is_safe_sympy_ast(s):
         return None
-    for match in _POWER_OP_RE.finditer(s):
-        if len(match.group(1)) > 3:
-            return None
     return s
 
 

@@ -61,6 +61,11 @@ def test_math_verifier_boxed_and_hash_equivalence() -> None:
     pathological = r"\boxed{" + ("(" * 400) + "x" + (")" * 400) + "}"
     assert verify_math_reward(pathological, "1") == pytest.approx(0.0)
     assert verify_math_reward(r"\boxed{9**9**9**9}", "1") == pytest.approx(0.0)
+    # Fix Round 1 regressions: hardened AST/power/dot/underscore guards.
+    assert verify_math_reward(r"\boxed{__import__('os')}", "1") == pytest.approx(0.0)
+    assert verify_math_reward(r"\boxed{9**(99*99)}", "1") == pytest.approx(0.0)
+    assert verify_math_reward(r"\boxed{x.y}", "1") == pytest.approx(0.0)
+    assert verify_math_reward(r"\boxed{x**2 + y**2}", "y**2 + x**2") == pytest.approx(1.0)
 
 
 def test_tool_verifier_valid_mcp_call_and_abstention() -> None:
@@ -330,3 +335,56 @@ def test_grpo_group_advantages_and_trainer_step(tmp_path: Path) -> None:
     assert latest is not None
     state = load_checkpoint(latest, model=_make_tiny_model(seed=0))
     assert int(state["step"]) == 2
+
+
+def test_grpo_eos_truncation_and_ref_model_kl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = _make_tiny_model(seed=31)
+    ref_model = _make_tiny_model(seed=99)
+    eos_id = 3
+    good_tok = 7
+    after_eos_tok = 9
+    prompt_ids = torch.tensor([1, 2, 4, 5], dtype=torch.long)
+
+    # Sequence 0 has EOS before `after_eos_tok`; sequence 1 has no EOS.
+    fake_sequences = torch.tensor(
+        [
+            [1, 2, 4, 5, good_tok, eos_id, after_eos_tok],
+            [1, 2, 4, 5, good_tok, 8, 6],
+        ],
+        dtype=torch.long,
+    )
+    monkeypatch.setattr(model, "generate_tokens", lambda **kwargs: fake_sequences.clone())
+
+    decoded_inputs: list[list[int]] = []
+
+    def _decode_fn(token_ids: list[int]) -> str:
+        decoded_inputs.append(list(token_ids))
+        # If token after EOS leaked into decoding, it would flip the reward to 0.0.
+        if after_eos_tok in token_ids:
+            return r"\boxed{999}"
+        return r"\boxed{1}" if token_ids == [good_tok] else r"\boxed{0}"
+
+    prompts = [
+        {
+            "task": "math",
+            "input_ids": prompt_ids,
+            "gold_answer": "1",
+            "eos_token_id": eos_id,
+            "decode_fn": _decode_fn,
+        }
+    ]
+
+    summary = run_grpo(
+        model=model,
+        prompts_iter=iter(prompts),
+        output_dir=tmp_path / "grpo_ref_ckpt",
+        max_steps=1,
+        group_size=2,
+        kl_coef=0.02,
+        num_loops=2,
+        max_new_tokens=3,
+        ref_model=ref_model,
+    )
+    assert decoded_inputs == [[good_tok], [good_tok, 8, 6]]
+    assert summary["reward_history"] == [pytest.approx(0.5)]
+    assert summary["kl_history"][0] > 0.0

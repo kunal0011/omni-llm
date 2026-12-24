@@ -101,6 +101,7 @@ def run_grpo(
     num_loops: int = 2,
     max_new_tokens: int = 64,
     *,
+    ref_model: OmniForCausalLM | None = None,
     lr: float = 1e-6,
     engram_lr: float = 1e-4,
     weight_decay: float = 0.01,
@@ -112,7 +113,14 @@ def run_grpo(
     keep_last: int = 2,
     tokenizer: Any = None,
 ) -> dict[str, Any]:
-    """Run Stage 3b verifiable GRPO with deterministic math and tool/MCP rewards."""
+    """Run Stage 3b verifiable GRPO with deterministic math and tool/MCP rewards.
+
+    When ``ref_model`` is provided, KL regularization is computed against the frozen
+    ``ref_model`` under ``torch.no_grad()`` so drift is actively penalized across steps.
+    When ``ref_model`` is ``None``, the trainer stays single-model (anchoring to the
+    pre-update rollout policy); in that mode ``kl_coef`` only produces a nonzero KL
+    value/gradient when ``inner_epochs > 1`` (not with a single gradient step per rollout).
+    """
     if group_size < 1:
         raise ValueError(f"group_size must be >= 1, got {group_size}")
     if max_new_tokens < 1:
@@ -158,7 +166,7 @@ def run_grpo(
         tok = prompt.get("tokenizer", tokenizer)
         eos_token_id = prompt.get("eos_token_id", getattr(tok, "eos_token_id", None))
 
-        # Rollout generation and reference logprobs under no_grad (single model in VRAM).
+        # Rollout generation and pre-update/reference logprobs under no_grad.
         model.eval()
         with torch.no_grad():
             sequences = model.generate_tokens(
@@ -172,15 +180,35 @@ def run_grpo(
             gen_len = int(sequences.shape[1]) - prompt_len
             if gen_len <= 0:
                 continue
-            ref_token_logp, _ = _completion_token_logps(
+            old_token_logp, _ = _completion_token_logps(
                 model, sequences, prompt_len=prompt_len, num_loops=int(num_loops)
             )
-            ref_token_logp = ref_token_logp.detach()
+            old_token_logp = old_token_logp.detach()
+            if ref_model is not None:
+                ref_was_training = ref_model.training
+                ref_device = _get_model_device(ref_model)
+                ref_model.eval()
+                try:
+                    ref_token_logp, _ = _completion_token_logps(
+                        ref_model,
+                        sequences.to(device=ref_device),
+                        prompt_len=prompt_len,
+                        num_loops=int(num_loops),
+                    )
+                    ref_token_logp = ref_token_logp.detach().to(device=device)
+                finally:
+                    if ref_was_training:
+                        ref_model.train()
+            else:
+                ref_token_logp = old_token_logp
 
-        # Score rollouts with deterministic math / tool verifiers.
+        # Score rollouts with deterministic math / tool verifiers (truncate at first EOS).
+        eos_int = int(eos_token_id) if eos_token_id is not None else None
         rewards_list: list[float] = []
         for g in range(int(group_size)):
             gen_ids = sequences[g, prompt_len:].detach().cpu().tolist()
+            if eos_int is not None and eos_int in gen_ids:
+                gen_ids = gen_ids[: gen_ids.index(eos_int)]
             text = _decode_completion(gen_ids, prompt=prompt, fallback_tokenizer=tokenizer)
             rewards_list.append(_score_completion(text, prompt))
 
@@ -188,9 +216,9 @@ def run_grpo(
         advantages = compute_group_advantages(rewards).unsqueeze(-1)  # [G, 1]
 
         # Build response mask up to and including the first EOS token if eos_token_id is set.
-        if eos_token_id is not None:
+        if eos_int is not None:
             resp_ids = sequences[:, prompt_len:]
-            is_eos = resp_ids.eq(int(eos_token_id))
+            is_eos = resp_ids.eq(eos_int)
             cumsum_eos = is_eos.cumsum(dim=-1)
             resp_mask = (cumsum_eos - is_eos.to(cumsum_eos.dtype)).eq(0).float()
         else:
@@ -205,7 +233,7 @@ def run_grpo(
         new_token_logp, z_loss = _completion_token_logps(
             model, sequences, prompt_len=prompt_len, num_loops=int(num_loops)
         )
-        log_ratio = (new_token_logp - ref_token_logp).clamp(-20.0, 20.0)
+        log_ratio = (new_token_logp - old_token_logp).clamp(-20.0, 20.0)
         ratio = torch.exp(log_ratio)
         surr1 = ratio * advantages
         surr2 = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps)) * advantages

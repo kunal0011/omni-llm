@@ -123,6 +123,15 @@ def _normalize_pair(pair: dict[str, Any], device: torch.device) -> dict[str, Ten
     }
 
 
+def _move_pair_to_device(
+    pair: dict[str, Tensor | None], device: torch.device
+) -> dict[str, Tensor | None]:
+    return {
+        k: (v.to(device=device) if v is not None else None)
+        for k, v in pair.items()
+    }
+
+
 def run_dpo(
     model: OmniForCausalLM,
     pairs_iter: Iterable[dict[str, Any]],
@@ -138,13 +147,14 @@ def run_dpo(
     save_every: int | None = None,
     keep_last: int = 2,
 ) -> dict[str, Any]:
-    """Run Stage 3a DPO using precomputed reference logprobs (no second model copy)."""
+    """Run Stage 3a DPO using precomputed CPU-cached reference logprobs (no second model copy)."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     device = _get_model_device(model)
     total_steps = int(max_steps)
 
     # Collect up to max_steps pairs and precompute frozen reference logprobs under no_grad.
+    # Keep all cached pair tensors and reference logprobs on CPU to preserve VRAM.
     raw_pairs: list[dict[str, Any]] = []
     iterator = iter(pairs_iter)
     for _ in range(max(0, total_steps)):
@@ -159,23 +169,30 @@ def run_dpo(
     try:
         with torch.no_grad():
             for raw in raw_pairs:
-                norm = _normalize_pair(raw, device=device)
-                assert norm["chosen_ids"] is not None and norm["rejected_ids"] is not None
+                norm_cpu = _normalize_pair(raw, device=torch.device("cpu"))
+                norm_dev = _move_pair_to_device(norm_cpu, device=device)
+                assert norm_dev["chosen_ids"] is not None and norm_dev["rejected_ids"] is not None
                 ref_c, _ = _compute_sequence_logp(
                     model,
-                    norm["chosen_ids"],
-                    labels=norm["chosen_labels"],
-                    attention_mask=norm["chosen_mask"],
+                    norm_dev["chosen_ids"],
+                    labels=norm_dev["chosen_labels"],
+                    attention_mask=norm_dev["chosen_mask"],
                     num_loops=num_loops,
                 )
                 ref_r, _ = _compute_sequence_logp(
                     model,
-                    norm["rejected_ids"],
-                    labels=norm["rejected_labels"],
-                    attention_mask=norm["rejected_mask"],
+                    norm_dev["rejected_ids"],
+                    labels=norm_dev["rejected_labels"],
+                    attention_mask=norm_dev["rejected_mask"],
                     num_loops=num_loops,
                 )
-                cached_pairs.append((norm, ref_c.detach(), ref_r.detach()))
+                cached_pairs.append(
+                    (
+                        norm_cpu,
+                        ref_c.detach().to(device="cpu"),
+                        ref_r.detach().to(device="cpu"),
+                    )
+                )
     finally:
         if was_training:
             model.train()
@@ -191,7 +208,10 @@ def run_dpo(
     step = 0
 
     model.train()
-    for norm, ref_c, ref_r in cached_pairs:
+    for norm_cpu, ref_c_cpu, ref_r_cpu in cached_pairs:
+        norm = _move_pair_to_device(norm_cpu, device=device)
+        ref_c = ref_c_cpu.to(device=device)
+        ref_r = ref_r_cpu.to(device=device)
         assert norm["chosen_ids"] is not None and norm["rejected_ids"] is not None
         optimizer_gpu.zero_grad(set_to_none=True)
         if optimizer_engram is not None:
