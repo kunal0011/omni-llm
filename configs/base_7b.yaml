@@ -1,0 +1,141 @@
+stage: pretrain
+
+model:
+  vocab_size: 151936
+  hidden_size: 1024
+  num_prelude_layers: 6
+  num_core_layers: 12
+  num_coda_layers: 6
+  max_loops: 3
+  default_num_loops: 3
+  num_attention_heads: 16
+  num_key_value_heads: 8
+  head_dim: 128
+  rms_norm_eps: 1.0e-6
+  rope_theta: 1000000.0
+  max_position_embeddings: 32768
+  sliding_window_size: 1024
+  global_attn_stride: 4
+  num_experts: 16
+  expert_intermediate_size: 1536
+  top_k: 2
+  routing_mode: paired
+  router_bias_gamma: 1.0e-3
+  router_z_loss_coef: 1.0e-4
+  engram_layers: [1, 5]
+  engram_ngram_orders: [2, 3]
+  engram_heads_per_order: 4
+  engram_dim: 128
+  engram_table_sizes:
+    - 2500009
+    - 2500027
+    - 2500049
+    - 2500051
+    - 2500067
+    - 2500081
+    - 2500087
+    - 2500097
+    - 2500109
+    - 2500117
+    - 2500151
+    - 2500159
+    - 2500163
+    - 2500171
+    - 2500187
+    - 2500213
+  engram_hash_multipliers:
+    - 3888144303861332309
+    - 9016591009773780679
+    - 3342872050095601351
+    - 2447723695350234533
+    - 9203313012554166463
+    - 6475037429020753561
+    - 7319222594074353031
+    - 476161530396600703
+    - 7369679023945423711
+    - 1892985213822399967
+    - 4420527053963667121
+    - 9200286684513627529
+    - 7843868942157404159
+    - 881195450409128069
+    - 5946928076008690201
+    - 3180999479775249773
+  engram_conv_kernel: 4
+  engram_master_dtype: float32
+  enable_early_exit: false
+  early_exit_threshold: null
+  tie_word_embeddings: true
+  canonical_vocab_map_path: null
+
+training:
+  target_tokens: 5000000000
+  seq_len_initial: 2048
+  seq_len_final: 4096
+  seq_len_extension_start_frac: 0.85
+  learning_rate: 1.5e-4
+  min_lr_ratio: 0.1
+  engram_lr: 5.0e-3
+  weight_decay: 0.1
+  warmup_ratio: 0.03
+  max_grad_norm: 1.0
+  optimizer_gpu: adamw_8bit
+  optimizer_engram: rowwise_adagrad_cpu
+  dtype: bfloat16
+  gradient_checkpointing: true
+  loop_curriculum:
+    - until_frac: 0.15
+      num_loops: 1
+    - until_frac: 0.40
+      num_loops: 2
+    - until_frac: 1.00
+      num_loops: 3
+  max_wall_minutes: 1380
+  keep_last_checkpoints: 2
+
+data:
+  holdout_fineweb_docs: 2000
+  datasets:
+    - name: HuggingFaceFW/fineweb-edu
+      config: sample-10BT
+      split: train
+      column: text
+      weight: 0.50
+      license: ODC-By-1.0
+    - name: HuggingFaceTB/smollm-corpus
+      config: cosmopedia-v2
+      split: train
+      column: text
+      weight: 0.30
+      license: Apache-2.0
+    - name: open-web-math/open-web-math
+      config: default
+      split: train
+      column: text
+      weight: 0.20
+      license: ODC-By-1.0
+
+profiles:
+  a100_40gb:
+    micro_batch_size: 4
+    grad_accum_steps: 32
+    seq_len: 2048
+    gradient_checkpointing: true
+    compile: false
+    dtype: bfloat16
+    target_vram_gb: 36
+  a100_80gb:
+    micro_batch_size: 8
+    grad_accum_steps: 16
+    seq_len: 2048
+    gradient_checkpointing: true
+    compile: true
+    dtype: bfloat16
+    target_vram_gb: 72
+  h100_80gb:
+    micro_batch_size: 16
+    grad_accum_steps: 8
+    seq_len: 2048
+    gradient_checkpointing: true
+    compile: true
+    dtype: bfloat16
+    target_vram_gb: 72

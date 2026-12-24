@@ -1,0 +1,77 @@
+stage: sft
+model_config: configs/base_7b.yaml
+
+training:
+  target_tokens: 200000000
+  seq_len: 4096
+  num_loops: 3
+  learning_rate: 2.0e-5
+  min_lr_ratio: 0.1
+  engram_lr: 1.0e-3
+  weight_decay: 0.05
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  optimizer_gpu: adamw_8bit
+  optimizer_engram: rowwise_adagrad_cpu
+  dtype: bfloat16
+  gradient_checkpointing: true
+  assistant_only_loss: true
+  chat_mode: non_thinking
+  max_wall_minutes: 1380
+  keep_last_checkpoints: 2
+
+data:
+  mcp_augment_fraction_of_tool_slice: 0.25
+  tool_holdout_per_dataset: 500
+  datasets:
+    - name: allenai/tulu-3-sft-mixture
+      split: train
+      column: messages
+      weight: 0.65
+      role: instruction
+      license: ODC-By-1.0
+    - name: HuggingFaceH4/ultrachat_200k
+      split: train_sft
+      val_split: test_sft
+      column: messages
+      weight: 0.15
+      role: chat
+      license: MIT
+    - name: NousResearch/hermes-function-calling-v1
+      split: train
+      column: conversations
+      weight: 0.07
+      role: tool
+      license: Apache-2.0
+    - name: Team-ACE/ToolACE
+      split: train
+      column: conversations
+      weight: 0.07
+      role: tool
+      license: Apache-2.0
+    - name: glaiveai/glaive-function-calling-v2
+      split: train
+      column: chat
+      weight: 0.06
+      role: tool
+      license: Apache-2.0
+
+profiles:
+  a100_40gb:
+    micro_batch_size: 2
+    grad_accum_steps: 32
+    seq_len: 4096
+    gradient_checkpointing: true
+    compile: false
+  a100_80gb:
+    micro_batch_size: 4
+    grad_accum_steps: 16
+    seq_len: 4096
+    gradient_checkpointing: true
+    compile: true
+  h100_80gb:
+    micro_batch_size: 8
+    grad_accum_steps: 8
+    seq_len: 4096
+    gradient_checkpointing: true
+    compile: true

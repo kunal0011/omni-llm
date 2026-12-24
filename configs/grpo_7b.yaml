@@ -1,0 +1,84 @@
+stage: grpo
+model_config: configs/base_7b.yaml
+
+training:
+  max_prompts: 15000
+  group_size: 8
+  max_prompt_len: 1024
+  max_new_tokens: 1024
+  num_loops: 3
+  kl_coef: 0.01
+  clip_eps: 0.2
+  learning_rate: 1.0e-6
+  min_lr_ratio: 0.1
+  engram_lr: 1.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  optimizer_gpu: adamw_8bit
+  optimizer_engram: rowwise_adagrad_cpu
+  dtype: bfloat16
+  gradient_checkpointing: true
+  temperature: 0.8
+  top_p: 0.95
+  max_wall_minutes: 1380
+  keep_last_checkpoints: 2
+
+rewards:
+  math_exact_weight: 1.0
+  math_format_weight: 0.1
+  math_sympy_timeout_sec: 2.0
+  tool_xml_json_weight: 0.25
+  tool_name_weight: 0.35
+  tool_schema_weight: 0.40
+  tool_abstention_reward: 1.0
+  tool_spurious_penalty: -0.5
+
+data:
+  tool_holdout_per_dataset: 500
+  datasets:
+    - name: openai/gsm8k
+      config: main
+      split: train
+      val_split: test
+      weight: 0.40
+      role: math
+      license: MIT
+    - name: AI-MO/NuminaMath-CoT
+      split: train
+      weight: 0.40
+      role: math
+      license: Apache-2.0
+    - name: Team-ACE/ToolACE
+      split: train
+      weight: 0.10
+      role: tool
+      license: Apache-2.0
+    - name: NousResearch/hermes-function-calling-v1
+      split: train
+      weight: 0.10
+      role: tool
+      license: Apache-2.0
+
+profiles:
+  a100_40gb:
+    micro_batch_size: 1
+    grad_accum_steps: 16
+    group_size: 4
+    num_loops: 2
+    gradient_checkpointing: true
+    compile: false
+  a100_80gb:
+    micro_batch_size: 2
+    grad_accum_steps: 8
+    group_size: 8
+    num_loops: 3
+    gradient_checkpointing: true
+    compile: true
+  h100_80gb:
+    micro_batch_size: 4
+    grad_accum_steps: 4
+    group_size: 8
+    num_loops: 3
+    gradient_checkpointing: true
+    compile: true

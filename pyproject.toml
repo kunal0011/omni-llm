@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omni-llm"
+version = "0.1.0"
+description = "Omni-7B: Looped Transformer + Sparse MoE + Host-Offloaded Engram N-Gram LLM"
+readme = "docs/superpowers/specs/2026-12-24-omni-7b-design.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.4",
+    "transformers>=4.45",
+    "safetensors>=0.4",
+    "datasets>=3.0",
+    "pyyaml>=6.0",
+    "numpy>=1.26",
+    "sympy>=1.13",
+    "huggingface-hub>=0.25",
+]
+
+[project.optional-dependencies]
+train = [
+    "bitsandbytes>=0.44",
+    "accelerate>=1.0",
+]
+mlx = [
+    "mlx>=0.20",
+    "mlx-lm>=0.20",
+]
+eval = [
+    "lm-eval>=0.4",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+omni-llm = "omni_llm.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omni_llm"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "network: tests requiring live network access or external downloads",
+]
+addopts = "-m 'not network'"

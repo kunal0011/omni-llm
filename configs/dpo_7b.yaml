@@ -1,0 +1,52 @@
+stage: dpo
+model_config: configs/base_7b.yaml
+
+training:
+  max_pairs: 30000
+  seq_len: 2048
+  num_loops: 3
+  beta: 0.1
+  learning_rate: 5.0e-6
+  min_lr_ratio: 0.1
+  engram_lr: 2.0e-4
+  weight_decay: 0.05
+  warmup_ratio: 0.05
+  max_grad_norm: 1.0
+  optimizer_gpu: adamw_8bit
+  optimizer_engram: rowwise_adagrad_cpu
+  dtype: bfloat16
+  gradient_checkpointing: true
+  precompute_ref_logprobs: true
+  max_wall_minutes: 1380
+  keep_last_checkpoints: 2
+
+data:
+  margin_filter_top_k: 30000
+  datasets:
+    - name: HuggingFaceH4/ultrafeedback_binarized
+      split: train_prefs
+      val_split: test_prefs
+      chosen_column: chosen
+      rejected_column: rejected
+      weight: 1.0
+      license: MIT
+
+profiles:
+  a100_40gb:
+    micro_batch_size: 2
+    grad_accum_steps: 16
+    seq_len: 2048
+    gradient_checkpointing: true
+    compile: false
+  a100_80gb:
+    micro_batch_size: 4
+    grad_accum_steps: 8
+    seq_len: 2048
+    gradient_checkpointing: true
+    compile: true
+  h100_80gb:
+    micro_batch_size: 8
+    grad_accum_steps: 4
+    seq_len: 2048
+    gradient_checkpointing: true
+    compile: true
