@@ -439,6 +439,26 @@ def _run_training_loop(
                 last_saved_step = step
             break
 
+    if step > start_step and last_saved_step != step:
+        trainer_state = _build_trainer_state(
+            step,
+            stage,
+            train_iter,
+            loss_history[-1] if loss_history else None,
+        )
+        saved = _save_and_maybe_sync(
+            out_path,
+            step,
+            model,
+            optimizer_gpu,
+            optimizer_engram,
+            trainer_state,
+            keep_last,
+            drive_dir,
+        )
+        last_ckpt_path = str(saved)
+        last_saved_step = step
+
     elapsed_seconds = max(time.monotonic() - wall_start, 1e-9)
     result: dict[str, Any] = {
         "step": step,

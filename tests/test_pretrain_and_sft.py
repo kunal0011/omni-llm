@@ -397,3 +397,32 @@ def test_partial_grad_accum_rescales_engram_gradients(tmp_path: Path) -> None:
     assert tables_full and len(tables_full) == len(tables_partial)
     for t_full, t_partial in zip(tables_full, tables_partial):
         assert torch.allclose(t_full, t_partial, atol=1e-6, rtol=1e-5)
+
+
+def test_pretrain_saves_final_checkpoint_when_not_multiple_of_save_every(tmp_path: Path) -> None:
+    model = _make_tiny_model(seed=55)
+    fixed_ids = torch.randint(0, model.config.vocab_size, (1, 10))
+    stream = _ResumableSyntheticStream([{"input_ids": fixed_ids, "labels": fixed_ids.clone()}])
+
+    out_dir = tmp_path / "final_save_out"
+    drive_dir = tmp_path / "final_save_drive"
+    res = run_pretrain(
+        model=model,
+        train_iter=stream,
+        config={
+            "learning_rate": 1e-3,
+            "engram_lr": 1e-2,
+            "save_every": 2,
+            "keep_last_checkpoints": 2,
+            "drive_dir": str(drive_dir),
+        },
+        output_dir=out_dir,
+        max_steps=5,
+    )
+    assert res["step"] == 5
+    assert res["stopped_reason"] == "completed"
+    assert res["checkpoint_path"] == str(out_dir / "ckpt_step_5")
+    assert (out_dir / "ckpt_step_5").is_dir()
+    assert (drive_dir / "ckpt_step_5").is_dir()
+    latest = find_latest_checkpoint(out_dir)
+    assert latest is not None and latest.name == "ckpt_step_5"

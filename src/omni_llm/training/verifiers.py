@@ -391,8 +391,11 @@ def verify_math_reward(completion: str, gold_answer: str) -> float:
     if pred is None or not isinstance(gold_answer, str):
         return 0.0
 
+    extracted_gold = extract_math_answer(gold_answer)
+    gold_str = extracted_gold if extracted_gold is not None else gold_answer
+
     norm_pred = _normalize_math_text(pred)
-    norm_gold = _normalize_math_text(gold_answer)
+    norm_gold = _normalize_math_text(gold_str)
     if not norm_pred or not norm_gold:
         return 0.0
 

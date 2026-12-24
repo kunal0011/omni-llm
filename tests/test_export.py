@@ -284,3 +284,66 @@ def test_export_mlx_bundle_writes_manifest_and_quantized_engram(tmp_path: Path) 
         assert quant_tensors[s_key].dtype == torch.float16
         assert quant_tensors[q_key].shape == raw_t.shape
         assert quant_tensors[s_key].shape == (raw_t.shape[0],)
+
+
+def test_from_pretrained_trust_remote_code_restores_engram_bf16_and_logits(
+    tmp_path: Path,
+) -> None:
+    from transformers import AutoModelForCausalLM
+
+    model = _make_tiny_model(seed=29)
+    with torch.no_grad():
+        for mod in model.engram_modules():
+            mod.beta.fill_(0.75)
+            for idx, tbl in enumerate(mod.master_tables):
+                tbl.fill_(0.1 * (idx + 1))
+
+    assert model.config.engram_master_dtype == "float32"
+    out_dir = tmp_path / "hf_packed_roundtrip"
+    package_hf_repo(
+        model=model,
+        output_dir=out_dir,
+        stage="instruct",
+        repo_id="kunal0011/omni-7b-instruct",
+        metrics=_sample_metrics(),
+        loop_ablation=_sample_loop_ablation(),
+    )
+
+    # Caller's in-memory config stays float32 while packed release config.json uses bfloat16.
+    assert model.config.engram_master_dtype == "float32"
+    packed_cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert packed_cfg["engram_master_dtype"] == "bfloat16"
+
+    reloaded = AutoModelForCausalLM.from_pretrained(
+        str(out_dir),
+        trust_remote_code=True,
+        dtype=torch.bfloat16,
+    )
+    reloaded.eval()
+
+    assert reloaded.config.engram_master_dtype == "bfloat16"
+    orig_mods = model.engram_modules()
+    rel_mods = reloaded.engram_modules()
+    assert len(orig_mods) == len(rel_mods) > 0
+    for orig_mod, rel_mod in zip(orig_mods, rel_mods):
+        for orig_tbl, rel_tbl in zip(orig_mod.master_tables, rel_mod.master_tables):
+            assert rel_tbl.device.type == "cpu"
+            assert rel_tbl.dtype == torch.bfloat16
+            assert torch.equal(rel_tbl, orig_tbl.to(torch.bfloat16))
+
+    # Build a bfloat16 reference copy with bf16-roundtripped Engram tables and check logit parity.
+    ref_model = model.to(dtype=torch.bfloat16).eval()
+    ref_model.load_engram_tables(ref_model.export_engram_bf16())
+    input_ids = torch.randint(0, model.config.vocab_size, (2, 10))
+    with torch.no_grad():
+        ref_logits = ref_model(input_ids=input_ids, num_loops=3).logits
+        rel_logits = reloaded(input_ids=input_ids, num_loops=3).logits
+    assert torch.allclose(ref_logits, rel_logits, atol=1e-3, rtol=1e-3)
+
+    # Zeroing Engram tables on reloaded must change logits, proving non-random Engram restoration.
+    with torch.no_grad():
+        for mod in rel_mods:
+            for tbl in mod.master_tables:
+                tbl.zero_()
+        zero_logits = reloaded(input_ids=input_ids, num_loops=3).logits
+    assert not torch.allclose(rel_logits, zero_logits, atol=1e-4)

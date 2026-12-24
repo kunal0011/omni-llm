@@ -57,9 +57,12 @@ class RotaryEmbedding(nn.Module):
         self.max_position_embeddings = max_position_embeddings
         self.theta = float(theta)
 
-        self._build_cache(max_position_embeddings, device=torch.device("cpu"))
+        inv_freq, cos, sin = self._compute_cache(max_position_embeddings, device=torch.device("cpu"))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._cos_cached = cos
+        self._sin_cached = sin
 
-    def _build_cache(self, seq_len: int, device: torch.device) -> None:
+    def _compute_cache(self, seq_len: int, device: torch.device) -> tuple[Tensor, Tensor, Tensor]:
         inv_freq = 1.0 / (
             self.theta
             ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim)
@@ -67,9 +70,34 @@ class RotaryEmbedding(nn.Module):
         positions = torch.arange(seq_len, device=device, dtype=torch.float32)
         freqs = torch.outer(positions, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self.register_buffer("_cos_cached", emb.cos(), persistent=False)
-        self.register_buffer("_sin_cached", emb.sin(), persistent=False)
+        return inv_freq, emb.cos(), emb.sin()
+
+    def _build_cache(self, seq_len: int, device: torch.device) -> None:
+        inv_freq, cos, sin = self._compute_cache(seq_len, device=device)
+        if not self._same_device(self.inv_freq.device, device) or self.inv_freq.dtype != torch.float32:
+            self._buffers["inv_freq"] = inv_freq
+        self._cos_cached = cos
+        self._sin_cached = sin
+
+    def _apply(self, fn, recurse: bool = True):  # type: ignore[override]
+        prev_inv_freq = self.inv_freq
+        super()._apply(fn, recurse=recurse)
+        target_device = self.inv_freq.device
+        if self.inv_freq.dtype != torch.float32:
+            self._buffers["inv_freq"] = prev_inv_freq.to(device=target_device, dtype=torch.float32)
+        self._cos_cached = self._cos_cached.to(device=target_device, dtype=torch.float32)
+        self._sin_cached = self._sin_cached.to(device=target_device, dtype=torch.float32)
+        return self
+
+    @staticmethod
+    def _same_device(a: torch.device, b: torch.device) -> bool:
+        if a.type != b.type:
+            return False
+        if a.type == "cuda":
+            idx_a = a.index if a.index is not None else torch.cuda.current_device()
+            idx_b = b.index if b.index is not None else torch.cuda.current_device()
+            return idx_a == idx_b
+        return True
 
     def forward(
         self,
@@ -85,7 +113,7 @@ class RotaryEmbedding(nn.Module):
         target_dtype = self.inv_freq.dtype if dtype is None else dtype
 
         end = offset + seq_len
-        if end > self._cos_cached.shape[0] or self._cos_cached.device != target_device:
+        if end > self._cos_cached.shape[0] or not self._same_device(self._cos_cached.device, target_device):
             new_len = max(end, self.max_position_embeddings, self._cos_cached.shape[0])
             self._build_cache(new_len, device=target_device)
 

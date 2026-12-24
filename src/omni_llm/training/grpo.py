@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from pathlib import Path
 import time
 from typing import Any
@@ -12,9 +13,19 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from omni_llm.model.modeling_omni import OmniCausalLMOutput, OmniForCausalLM
-from omni_llm.training.checkpoint import save_atomic_checkpoint, sync_checkpoint
+from omni_llm.training.checkpoint import (
+    find_latest_checkpoint,
+    load_checkpoint,
+    save_atomic_checkpoint,
+    sync_checkpoint,
+)
 from omni_llm.training.optim import build_gpu_optimizer
-from omni_llm.training.pretrain import _build_engram_optimizer, _get_model_device
+from omni_llm.training.pretrain import (
+    _build_engram_optimizer,
+    _get_model_device,
+    _restore_rng_state,
+    _snapshot_rng_state,
+)
 from omni_llm.training.verifiers import verify_math_reward, verify_tool_reward
 
 
@@ -110,6 +121,10 @@ def run_grpo(
     temperature: float = 0.8,
     top_p: float = 0.95,
     max_grad_norm: float = 1.0,
+    grad_accum_steps: int = 1,
+    use_8bit: bool = False,
+    gradient_checkpointing: bool = False,
+    dtype: str = "bfloat16",
     save_every: int | None = None,
     keep_last: int = 2,
     tokenizer: Any = None,
@@ -129,24 +144,58 @@ def run_grpo(
     if max_new_tokens < 1:
         raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
 
+    wall_start = time.monotonic()
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     device = _get_model_device(model)
     total_steps = int(max_steps)
+    grad_accum = max(1, int(grad_accum_steps))
 
-    optimizer_gpu = build_gpu_optimizer(model=model, lr=float(lr), weight_decay=float(weight_decay))
+    if gradient_checkpointing:
+        model.gradient_checkpointing = True
+
+    optimizer_gpu = build_gpu_optimizer(
+        model=model,
+        lr=float(lr),
+        weight_decay=float(weight_decay),
+        use_8bit=bool(use_8bit),
+    )
     engram_tables, optimizer_engram = _build_engram_optimizer(model)
 
+    start_step = 0
+    resumed_from: str | None = None
+    last_saved_step: int | None = None
+    last_ckpt_path: str | None = None
+    latest_ckpt = find_latest_checkpoint(out_path)
+    if latest_ckpt is not None:
+        loaded_state = load_checkpoint(
+            ckpt_dir=latest_ckpt,
+            model=model,
+            optimizer_gpu=optimizer_gpu,
+            optimizer_engram=optimizer_engram,
+            prefer_fp32_master=True,
+        )
+        start_step = int(loaded_state.get("step", 0))
+        resumed_from = str(latest_ckpt)
+        last_saved_step = start_step
+        last_ckpt_path = resumed_from
+        _restore_rng_state(loaded_state)
+
+    use_bf16_autocast = device.type == "cuda" and str(dtype).lower() in {"bf16", "bfloat16"}
     loss_history: list[float] = []
     reward_history: list[float] = []
     kl_history: list[float] = []
-    last_ckpt_path: str | None = None
-    last_saved_step: int | None = None
     stopped_reason = "completed"
-    wall_start = time.monotonic()
 
     prompt_iter = iter(prompts_iter)
-    step = 0
+    if start_step > 0 and start_step < total_steps:
+        for _ in range(start_step * grad_accum):
+            try:
+                next(prompt_iter)
+            except StopIteration:
+                break
+
+    step = start_step
     while step < total_steps:
         if (
             max_wall_minutes is not None
@@ -154,119 +203,167 @@ def run_grpo(
         ):
             stopped_reason = "max_wall_minutes"
             break
-        try:
-            prompt = next(prompt_iter)
-        except StopIteration:
-            stopped_reason = "data_exhausted"
-            break
 
-        if "input_ids" not in prompt:
-            raise KeyError("GRPO prompt must contain 'input_ids'")
-        prompt_ids = prompt["input_ids"]
-        if not isinstance(prompt_ids, Tensor):
-            prompt_ids = torch.tensor(prompt_ids, dtype=torch.long)
-        if prompt_ids.ndim == 2:
-            prompt_ids = prompt_ids[0]
-        prompt_ids = prompt_ids.to(device=device, dtype=torch.long)
-        prompt_len = int(prompt_ids.numel())
-        if prompt_len <= 0:
-            raise ValueError("GRPO prompt 'input_ids' must be non-empty")
-        batch_prompts = prompt_ids.unsqueeze(0).expand(int(group_size), -1).contiguous()
-
-        tok = prompt.get("tokenizer", tokenizer)
-        eos_token_id = prompt.get("eos_token_id", getattr(tok, "eos_token_id", None))
-
-        # Rollout generation and pre-update/reference logprobs under no_grad.
-        model.eval()
-        with torch.no_grad():
-            sequences = model.generate_tokens(
-                input_ids=batch_prompts,
-                max_new_tokens=int(max_new_tokens),
-                num_loops=int(num_loops),
-                temperature=float(temperature),
-                top_p=float(top_p),
-                eos_token_id=eos_token_id,
-            )
-            gen_len = int(sequences.shape[1]) - prompt_len
-            if gen_len <= 0:
-                continue
-            old_token_logp, _ = _completion_token_logps(
-                model, sequences, prompt_len=prompt_len, num_loops=int(num_loops)
-            )
-            old_token_logp = old_token_logp.detach()
-            if ref_model is not None:
-                ref_was_training = ref_model.training
-                ref_device = _get_model_device(ref_model)
-                ref_model.eval()
-                try:
-                    ref_token_logp, _ = _completion_token_logps(
-                        ref_model,
-                        sequences.to(device=ref_device),
-                        prompt_len=prompt_len,
-                        num_loops=int(num_loops),
-                    )
-                    ref_token_logp = ref_token_logp.detach().to(device=device)
-                finally:
-                    if ref_was_training:
-                        ref_model.train()
-            else:
-                ref_token_logp = old_token_logp
-
-        # Score rollouts with deterministic math / tool verifiers (truncate at first EOS).
-        eos_int = int(eos_token_id) if eos_token_id is not None else None
-        rewards_list: list[float] = []
-        for g in range(int(group_size)):
-            gen_ids = sequences[g, prompt_len:].detach().cpu().tolist()
-            if eos_int is not None and eos_int in gen_ids:
-                gen_ids = gen_ids[: gen_ids.index(eos_int)]
-            text = _decode_completion(gen_ids, prompt=prompt, fallback_tokenizer=tokenizer)
-            rewards_list.append(_score_completion(text, prompt))
-
-        rewards = torch.tensor(rewards_list, device=device, dtype=torch.float32)
-        advantages = compute_group_advantages(rewards).unsqueeze(-1)  # [G, 1]
-
-        # Build response mask up to and including the first EOS token if eos_token_id is set.
-        if eos_int is not None:
-            resp_ids = sequences[:, prompt_len:]
-            is_eos = resp_ids.eq(eos_int)
-            cumsum_eos = is_eos.cumsum(dim=-1)
-            resp_mask = (cumsum_eos - is_eos.to(cumsum_eos.dtype)).eq(0).float()
-        else:
-            resp_mask = torch.ones((int(group_size), gen_len), device=device, dtype=torch.float32)
-
-        # Policy update step with clipped surrogate objective + k3 KL penalty.
-        model.train()
         optimizer_gpu.zero_grad(set_to_none=True)
         if optimizer_engram is not None:
             optimizer_engram.zero_grad(engram_tables)
 
-        new_token_logp, z_loss = _completion_token_logps(
-            model, sequences, prompt_len=prompt_len, num_loops=int(num_loops)
-        )
-        log_ratio = (new_token_logp - old_token_logp).clamp(-20.0, 20.0)
-        ratio = torch.exp(log_ratio)
-        surr1 = ratio * advantages
-        surr2 = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps)) * advantages
-        pg_loss = -torch.minimum(surr1, surr2)
+        step_loss = 0.0
+        step_reward = 0.0
+        step_kl = 0.0
+        microbatches_done = 0
 
-        kl_diff = (ref_token_logp - new_token_logp).clamp(-20.0, 20.0)
-        kl = torch.exp(kl_diff) - kl_diff - 1.0
+        for _ in range(grad_accum):
+            try:
+                prompt = next(prompt_iter)
+            except StopIteration:
+                stopped_reason = "data_exhausted"
+                break
 
-        token_denom = resp_mask.sum().clamp_min(1.0)
-        grpo_loss = ((pg_loss + float(kl_coef) * kl) * resp_mask).sum() / token_denom
-        mean_kl = (kl * resp_mask).sum() / token_denom
-        total_loss = grpo_loss + z_loss
+            if "input_ids" not in prompt:
+                raise KeyError("GRPO prompt must contain 'input_ids'")
+            prompt_ids = prompt["input_ids"]
+            if not isinstance(prompt_ids, Tensor):
+                prompt_ids = torch.tensor(prompt_ids, dtype=torch.long)
+            if prompt_ids.ndim == 2:
+                prompt_ids = prompt_ids[0]
+            prompt_ids = prompt_ids.to(device=device, dtype=torch.long)
+            prompt_len = int(prompt_ids.numel())
+            if prompt_len <= 0:
+                raise ValueError("GRPO prompt 'input_ids' must be non-empty")
+            batch_prompts = prompt_ids.unsqueeze(0).expand(int(group_size), -1).contiguous()
 
-        total_loss.backward()
+            tok = prompt.get("tokenizer", tokenizer)
+            eos_token_id = prompt.get("eos_token_id", getattr(tok, "eos_token_id", None))
+
+            # Rollout generation and pre-update/reference logprobs under no_grad.
+            model.eval()
+            with torch.no_grad():
+                rollout_ctx = (
+                    torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+                    if use_bf16_autocast
+                    else nullcontext()
+                )
+                with rollout_ctx:
+                    sequences = model.generate_tokens(
+                        input_ids=batch_prompts,
+                        max_new_tokens=int(max_new_tokens),
+                        num_loops=int(num_loops),
+                        temperature=float(temperature),
+                        top_p=float(top_p),
+                        eos_token_id=eos_token_id,
+                    )
+                    gen_len = int(sequences.shape[1]) - prompt_len
+                    if gen_len <= 0:
+                        continue
+                    old_token_logp, _ = _completion_token_logps(
+                        model, sequences, prompt_len=prompt_len, num_loops=int(num_loops)
+                    )
+                old_token_logp = old_token_logp.detach()
+                if ref_model is not None:
+                    ref_was_training = ref_model.training
+                    ref_device = _get_model_device(ref_model)
+                    ref_use_bf16 = ref_device.type == "cuda" and str(dtype).lower() in {
+                        "bf16",
+                        "bfloat16",
+                    }
+                    ref_model.eval()
+                    try:
+                        ref_ctx = (
+                            torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+                            if ref_use_bf16
+                            else nullcontext()
+                        )
+                        with ref_ctx:
+                            ref_token_logp, _ = _completion_token_logps(
+                                ref_model,
+                                sequences.to(device=ref_device),
+                                prompt_len=prompt_len,
+                                num_loops=int(num_loops),
+                            )
+                        ref_token_logp = ref_token_logp.detach().to(device=device)
+                    finally:
+                        if ref_was_training:
+                            ref_model.train()
+                else:
+                    ref_token_logp = old_token_logp
+
+            # Score rollouts with deterministic math / tool verifiers (truncate at first EOS).
+            eos_int = int(eos_token_id) if eos_token_id is not None else None
+            rewards_list: list[float] = []
+            for g in range(int(group_size)):
+                gen_ids = sequences[g, prompt_len:].detach().cpu().tolist()
+                if eos_int is not None and eos_int in gen_ids:
+                    gen_ids = gen_ids[: gen_ids.index(eos_int)]
+                text = _decode_completion(gen_ids, prompt=prompt, fallback_tokenizer=tokenizer)
+                rewards_list.append(_score_completion(text, prompt))
+
+            rewards = torch.tensor(rewards_list, device=device, dtype=torch.float32)
+            advantages = compute_group_advantages(rewards).unsqueeze(-1)  # [G, 1]
+
+            # Build response mask up to and including the first EOS token if eos_token_id is set.
+            if eos_int is not None:
+                resp_ids = sequences[:, prompt_len:]
+                is_eos = resp_ids.eq(eos_int)
+                cumsum_eos = is_eos.cumsum(dim=-1)
+                resp_mask = (cumsum_eos - is_eos.to(cumsum_eos.dtype)).eq(0).float()
+            else:
+                resp_mask = torch.ones((int(group_size), gen_len), device=device, dtype=torch.float32)
+
+            # Policy update microbatch with clipped surrogate objective + k3 KL penalty.
+            model.train()
+            autocast_ctx = (
+                torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+                if use_bf16_autocast
+                else nullcontext()
+            )
+            with autocast_ctx:
+                new_token_logp, z_loss = _completion_token_logps(
+                    model, sequences, prompt_len=prompt_len, num_loops=int(num_loops)
+                )
+                log_ratio = (new_token_logp - old_token_logp).clamp(-20.0, 20.0)
+                ratio = torch.exp(log_ratio)
+                surr1 = ratio * advantages
+                surr2 = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps)) * advantages
+                pg_loss = -torch.minimum(surr1, surr2)
+
+                kl_diff = (ref_token_logp - new_token_logp).clamp(-20.0, 20.0)
+                kl = torch.exp(kl_diff) - kl_diff - 1.0
+
+                token_denom = resp_mask.sum().clamp_min(1.0)
+                grpo_loss = ((pg_loss + float(kl_coef) * kl) * resp_mask).sum() / token_denom
+                mean_kl = (kl * resp_mask).sum() / token_denom
+                total_loss = grpo_loss + z_loss
+
+            (total_loss / float(grad_accum)).backward()
+            step_loss += float(total_loss.detach().item())
+            step_reward += float(rewards.mean().item())
+            step_kl += float(mean_kl.detach().item())
+            microbatches_done += 1
+
+        if microbatches_done == 0:
+            break
+
+        if microbatches_done != grad_accum:
+            scale = float(grad_accum) / float(microbatches_done)
+            for param in model.parameters():
+                if param.grad is not None:
+                    param.grad.mul_(scale)
+            for mod in model.engram_modules():
+                for queue in mod.sparse_grad_queues:
+                    for q_idx, (indices, grad) in enumerate(queue):
+                        queue[q_idx] = (indices, grad * scale)
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), float(max_grad_norm))
         optimizer_gpu.step()
         if optimizer_engram is not None:
             optimizer_engram.step(engram_tables, lr=float(engram_lr))
         model.update_all_router_biases()
 
-        loss_val = float(total_loss.detach().item())
-        mean_reward = float(rewards.mean().item())
-        kl_val = float(mean_kl.detach().item())
+        inv_mb = 1.0 / float(microbatches_done)
+        loss_val = step_loss * inv_mb
+        mean_reward = step_reward * inv_mb
+        kl_val = step_kl * inv_mb
         loss_history.append(loss_val)
         reward_history.append(mean_reward)
         kl_history.append(kl_val)
@@ -288,6 +385,7 @@ def run_grpo(
                     "group_size": int(group_size),
                     "kl_coef": float(kl_coef),
                     "num_loops": int(num_loops),
+                    **_snapshot_rng_state(),
                 },
                 save_engram_master=True,
                 keep_last=keep_last,
@@ -296,6 +394,9 @@ def run_grpo(
                 sync_checkpoint(saved, drive_dir=drive_dir)
             last_ckpt_path = str(saved)
             last_saved_step = step
+
+        if stopped_reason == "data_exhausted":
+            break
 
     if last_saved_step != step:
         saved = save_atomic_checkpoint(
@@ -313,6 +414,7 @@ def run_grpo(
                 "group_size": int(group_size),
                 "kl_coef": float(kl_coef),
                 "num_loops": int(num_loops),
+                **_snapshot_rng_state(),
             },
             save_engram_master=True,
             keep_last=keep_last,
@@ -323,7 +425,9 @@ def run_grpo(
 
     return {
         "step": step,
-        "steps_run": step,
+        "start_step": start_step,
+        "steps_run": step - start_step,
+        "resumed_from": resumed_from,
         "loss_history": loss_history,
         "reward_history": reward_history,
         "kl_history": kl_history,

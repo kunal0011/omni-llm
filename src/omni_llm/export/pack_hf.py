@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import fnmatch
 import json
 import re
@@ -277,8 +278,10 @@ def package_hf_repo(
         rewritten = _rewrite_model_imports_to_relative(source, filename=filename)
         (out / filename).write_text(rewritten, encoding="utf-8")
 
-    # 2. Save config.json (carrying auto_map for trust_remote_code=True).
-    model.config.to_json_file(str(out / "config.json"))
+    # 2. Save config.json (carrying auto_map for trust_remote_code=True and bf16 Engram inference dtype).
+    release_config = copy.deepcopy(model.config)
+    release_config.engram_master_dtype = "bfloat16"
+    release_config.to_json_file(str(out / "config.json"))
 
     # 3. Save generation_config.json without leaking MoE routing top_k.
     gen_config = model.config.default_generation_config()

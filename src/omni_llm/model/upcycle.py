@@ -221,13 +221,17 @@ def upcycle_from_hf(
     noise_std: float = 0.01,
     seed: int = 42,
 ) -> Path:
-    """Load a dense teacher lazily from Hugging Face, upcycle, and save backbone + Engram tables."""
+    """Load a dense teacher lazily from Hugging Face, upcycle, and save backbone + Engram + tokenizer."""
     from safetensors.torch import save_file
-    from transformers import AutoModelForCausalLM
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from omni_llm.data.templates import NON_THINKING_CHAT_TEMPLATE
+    from omni_llm.model.engram import install_canonical_vocab_map
+    from omni_llm.training.checkpoint import _collect_tied_skip_keys
 
     teacher = AutoModelForCausalLM.from_pretrained(
         seed_model_id,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         low_cpu_mem_usage=True,
     )
     teacher_state_dict = teacher.state_dict()
@@ -240,13 +244,38 @@ def upcycle_from_hf(
     del teacher_state_dict
     del teacher
 
+    tokenizer = AutoTokenizer.from_pretrained(seed_model_id, trust_remote_code=True)
+    install_canonical_vocab_map(model, tokenizer)
+
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(out_path)
 
+    # Save config.json.
+    model.config.to_json_file(str(out_path / "config.json"))
+
+    # Save single-file bfloat16 model.safetensors with tied weights deduplicated.
+    raw_state = model.state_dict()
+    skip_tied = _collect_tied_skip_keys(model, raw_state)
+    model_tensors: dict[str, Tensor] = {}
+    for key, tensor in raw_state.items():
+        if key in skip_tied:
+            continue
+        cpu_t = tensor.detach().to(device="cpu")
+        if cpu_t.is_floating_point():
+            cpu_t = cpu_t.to(dtype=torch.bfloat16)
+        model_tensors[key] = cpu_t.contiguous()
+    save_file(model_tensors, str(out_path / "model.safetensors"), metadata={"format": "pt"})
+
+    # Save bfloat16 Engram tables.
     engram_tables = model.export_engram_bf16()
     if engram_tables:
-        save_file(engram_tables, str(out_path / "engram_tables.safetensors"))
+        save_file(engram_tables, str(out_path / "engram_tables.safetensors"), metadata={"format": "pt"})
+
+    # Persist seed tokenizer with enforced non-thinking ChatML/Hermes chat template.
+    if getattr(tokenizer, "pad_token_id", None) is None and getattr(tokenizer, "eos_token_id", None) is not None:
+        tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.chat_template = NON_THINKING_CHAT_TEMPLATE
+    tokenizer.save_pretrained(str(out_path))
 
     return out_path
 

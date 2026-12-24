@@ -388,3 +388,102 @@ def test_grpo_eos_truncation_and_ref_model_kl(tmp_path: Path, monkeypatch: pytes
     assert decoded_inputs == [[good_tok], [good_tok, 8, 6]]
     assert summary["reward_history"] == [pytest.approx(0.5)]
     assert summary["kl_history"][0] > 0.0
+
+
+def test_math_verifier_raw_gsm8k_and_numinamath_gold_answers() -> None:
+    assert verify_math_reward("Reasoning...\n#### 42", "Step 1: 6*7=42\n#### 42") == pytest.approx(1.0)
+    assert verify_math_reward(r"Final: \boxed{42}", "Step 1: 6*7=42\n#### 42") == pytest.approx(1.0)
+    assert verify_math_reward(r"Thus \boxed{\frac{1}{2}}", r"Detailed proof...\n\boxed{0.5}") == pytest.approx(1.0)
+    assert verify_math_reward(r"Wrong \boxed{41}", "Step 1: 6*7=42\n#### 42") == pytest.approx(0.0)
+
+
+def test_dpo_and_grpo_resume_grad_accum_and_ref_model(tmp_path: Path) -> None:
+    vocab = 512
+    torch.manual_seed(101)
+    pairs = []
+    for _ in range(8):
+        p = torch.randint(0, vocab, (4,), dtype=torch.long)
+        c = torch.cat([p, torch.randint(0, vocab, (4,), dtype=torch.long)])
+        r = torch.cat([p, torch.randint(0, vocab, (4,), dtype=torch.long)])
+        pairs.append({"chosen_input_ids": c, "rejected_input_ids": r, "prompt_len": 4})
+
+    dpo_dir = tmp_path / "dpo_resume"
+    ref_model = _make_tiny_model(seed=41)
+    model_1 = _make_tiny_model(seed=41)
+    res1 = run_dpo(
+        model=model_1,
+        pairs_iter=pairs,
+        output_dir=dpo_dir,
+        max_steps=1,
+        grad_accum_steps=2,
+        gradient_checkpointing=True,
+        ref_model=ref_model,
+    )
+    assert res1["step"] == 1
+    assert res1["steps_run"] == 1
+    assert model_1.gradient_checkpointing is True
+
+    # Resume to step 2 with fresh model + explicit ref_model.
+    model_2 = _make_tiny_model(seed=99)
+    res2 = run_dpo(
+        model=model_2,
+        pairs_iter=pairs,
+        output_dir=dpo_dir,
+        max_steps=2,
+        grad_accum_steps=2,
+        gradient_checkpointing=True,
+        ref_model=ref_model,
+    )
+    assert res2["start_step"] == 1
+    assert res2["step"] == 2
+    assert res2["steps_run"] == 1
+    assert res2["resumed_from"] == str(dpo_dir / "ckpt_step_1")
+    assert len(res2["loss_history"]) == 1
+
+    # GRPO resume + grad_accum_steps=2 + ref_model KL.
+    prompts = [
+        {
+            "task": "math",
+            "input_ids": torch.randint(0, vocab, (4,), dtype=torch.long),
+            "gold_answer": "4",
+            "decode_fn": lambda _ids, i=idx: "#### 4" if i % 2 == 0 else "#### 0",
+        }
+        for idx in range(6)
+    ]
+    grpo_dir = tmp_path / "grpo_resume"
+    g_model_1 = _make_tiny_model(seed=51)
+    g_ref = _make_tiny_model(seed=52)
+    g1 = run_grpo(
+        model=g_model_1,
+        prompts_iter=prompts,
+        output_dir=grpo_dir,
+        max_steps=1,
+        group_size=2,
+        max_new_tokens=3,
+        num_loops=1,
+        grad_accum_steps=2,
+        gradient_checkpointing=True,
+        ref_model=g_ref,
+    )
+    assert g1["step"] == 1
+    assert g1["steps_run"] == 1
+    assert g1["kl_history"][0] > 0.0
+
+    g_model_2 = _make_tiny_model(seed=99)
+    g2 = run_grpo(
+        model=g_model_2,
+        prompts_iter=prompts,
+        output_dir=grpo_dir,
+        max_steps=2,
+        group_size=2,
+        max_new_tokens=3,
+        num_loops=1,
+        grad_accum_steps=2,
+        gradient_checkpointing=True,
+        ref_model=g_ref,
+    )
+    assert g2["start_step"] == 1
+    assert g2["step"] == 2
+    assert g2["steps_run"] == 1
+    assert g2["resumed_from"] == str(grpo_dir / "ckpt_step_1")
+    assert g2["kl_history"][0] > 0.0

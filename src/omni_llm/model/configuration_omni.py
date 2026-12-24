@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import yaml
 from transformers import GenerationConfig, PretrainedConfig
 
 DEFAULT_ENGRAM_PRIME_START = 2_500_009
@@ -416,6 +415,8 @@ class OmniConfig(PretrainedConfig):
     @classmethod
     def from_yaml(cls, path: str | Path) -> OmniConfig:
         """Load an ``OmniConfig`` from a YAML file (either flat or with a ``model:`` block)."""
+        import yaml
+
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError(f"Expected mapping in YAML config {path}, got {type(raw).__name__}")

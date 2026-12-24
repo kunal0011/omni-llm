@@ -429,3 +429,25 @@ def test_core_layer_engram_kv_cache_isolation_across_loops() -> None:
         assert torch.allclose(decoded_tail, full_out.logits[:, prefill_len:, :], atol=1e-4), (
             f"Max diff: {(decoded_tail - full_out.logits[:, prefill_len:, :]).abs().max().item()}"
         )
+
+
+def test_forward_all_ignore_labels_returns_zero_lm_loss_no_nan() -> None:
+    torch.manual_seed(42)
+    cfg = _make_tiny_config()
+    model = OmniForCausalLM(cfg)
+    _activate_all_branches(model, seed=17)
+    model.train()
+
+    input_ids = torch.randint(0, cfg.vocab_size, (2, 10))
+    all_masked_labels = torch.full_like(input_ids, -100)
+    out = model(input_ids=input_ids, labels=all_masked_labels, num_loops=2)
+
+    assert out.lm_loss is not None
+    assert out.loss is not None
+    assert float(out.lm_loss.item()) == 0.0
+    assert torch.isfinite(out.loss).item()
+
+    out.loss.backward()
+    for name, param in model.named_parameters():
+        if param.grad is not None:
+            assert torch.isfinite(param.grad).all(), f"Non-finite gradient in {name}"

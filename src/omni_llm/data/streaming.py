@@ -507,6 +507,8 @@ class PackedSequenceStream(IterableDataset):
             chunk_labels = self._buf_labels[: self.seq_len]
             del self._buf_input_ids[: self.seq_len]
             del self._buf_labels[: self.seq_len]
+            if not any(lbl != IGNORE_INDEX for lbl in chunk_labels[1:]):
+                continue
             self._emitted_batches += 1
             yield {
                 "input_ids": torch.tensor(chunk_ids, dtype=torch.long),
@@ -529,6 +531,7 @@ class PackedSequenceStream(IterableDataset):
                 break
 
             done_eval_holdout = False
+            emitted_this_epoch = 0
             for row in raw_it:
                 raw_idx = self._doc_index
                 self._doc_index += 1
@@ -556,13 +559,16 @@ class PackedSequenceStream(IterableDataset):
                     chunk_labels = self._buf_labels[: self.seq_len]
                     del self._buf_input_ids[: self.seq_len]
                     del self._buf_labels[: self.seq_len]
+                    if not any(lbl != IGNORE_INDEX for lbl in chunk_labels[1:]):
+                        continue
                     self._emitted_batches += 1
+                    emitted_this_epoch += 1
                     yield {
                         "input_ids": torch.tensor(chunk_ids, dtype=torch.long),
                         "labels": torch.tensor(chunk_labels, dtype=torch.long),
                     }
 
-            if done_eval_holdout or not self.cycle:
+            if done_eval_holdout or not self.cycle or emitted_this_epoch == 0:
                 break
             self._source_epoch += 1
             self._doc_index = 0
@@ -573,11 +579,12 @@ class PackedSequenceStream(IterableDataset):
             chunk_labels = self._buf_labels + [IGNORE_INDEX] * pad_len
             self._buf_input_ids.clear()
             self._buf_labels.clear()
-            self._emitted_batches += 1
-            yield {
-                "input_ids": torch.tensor(chunk_ids, dtype=torch.long),
-                "labels": torch.tensor(chunk_labels, dtype=torch.long),
-            }
+            if any(lbl != IGNORE_INDEX for lbl in chunk_labels[1:]):
+                self._emitted_batches += 1
+                yield {
+                    "input_ids": torch.tensor(chunk_ids, dtype=torch.long),
+                    "labels": torch.tensor(chunk_labels, dtype=torch.long),
+                }
 
 
 class MixedStreamingLoader(IterableDataset):

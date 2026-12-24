@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import nullcontext
+import json
 from pathlib import Path
 import time
 from typing import Any
@@ -12,9 +14,19 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from omni_llm.model.modeling_omni import OmniCausalLMOutput, OmniForCausalLM
-from omni_llm.training.checkpoint import save_atomic_checkpoint, sync_checkpoint
+from omni_llm.training.checkpoint import (
+    find_latest_checkpoint,
+    load_checkpoint,
+    save_atomic_checkpoint,
+    sync_checkpoint,
+)
 from omni_llm.training.optim import build_gpu_optimizer
-from omni_llm.training.pretrain import _build_engram_optimizer, _get_model_device
+from omni_llm.training.pretrain import (
+    _build_engram_optimizer,
+    _get_model_device,
+    _restore_rng_state,
+    _snapshot_rng_state,
+)
 
 
 def compute_dpo_loss(
@@ -141,120 +153,233 @@ def run_dpo(
     beta: float = 0.1,
     lr: float = 5e-6,
     *,
+    ref_model: OmniForCausalLM | None = None,
     num_loops: int | None = None,
     engram_lr: float = 1e-4,
     weight_decay: float = 0.01,
     max_grad_norm: float = 1.0,
+    grad_accum_steps: int = 1,
+    use_8bit: bool = False,
+    gradient_checkpointing: bool = False,
+    dtype: str = "bfloat16",
     save_every: int | None = None,
     keep_last: int = 2,
     max_wall_minutes: float | None = None,
     drive_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run Stage 3a DPO using precomputed CPU-cached reference logprobs (no second model copy)."""
+    wall_start = time.monotonic()
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     device = _get_model_device(model)
     total_steps = int(max_steps)
+    grad_accum = max(1, int(grad_accum_steps))
 
-    # Collect up to max_steps pairs and precompute frozen reference logprobs under no_grad.
-    # Keep all cached pair tensors and reference logprobs on CPU to preserve VRAM.
-    raw_pairs: list[dict[str, Any]] = []
-    iterator = iter(pairs_iter)
-    for _ in range(max(0, total_steps)):
-        try:
-            raw_pairs.append(next(iterator))
-        except StopIteration:
-            break
+    if gradient_checkpointing:
+        model.gradient_checkpointing = True
 
-    cached_pairs: list[tuple[dict[str, Tensor | None], Tensor, Tensor]] = []
-    was_training = model.training
-    model.eval()
-    try:
-        with torch.no_grad():
-            for raw in raw_pairs:
-                norm_cpu = _normalize_pair(raw, device=torch.device("cpu"))
-                norm_dev = _move_pair_to_device(norm_cpu, device=device)
-                assert norm_dev["chosen_ids"] is not None and norm_dev["rejected_ids"] is not None
-                ref_c, _ = _compute_sequence_logp(
-                    model,
-                    norm_dev["chosen_ids"],
-                    labels=norm_dev["chosen_labels"],
-                    attention_mask=norm_dev["chosen_mask"],
-                    num_loops=num_loops,
-                )
-                ref_r, _ = _compute_sequence_logp(
-                    model,
-                    norm_dev["rejected_ids"],
-                    labels=norm_dev["rejected_labels"],
-                    attention_mask=norm_dev["rejected_mask"],
-                    num_loops=num_loops,
-                )
-                cached_pairs.append(
-                    (
-                        norm_cpu,
-                        ref_c.detach().to(device="cpu"),
-                        ref_r.detach().to(device="cpu"),
-                    )
-                )
-    finally:
-        if was_training:
-            model.train()
-
-    optimizer_gpu = build_gpu_optimizer(model=model, lr=float(lr), weight_decay=float(weight_decay))
+    optimizer_gpu = build_gpu_optimizer(
+        model=model,
+        lr=float(lr),
+        weight_decay=float(weight_decay),
+        use_8bit=bool(use_8bit),
+    )
     engram_tables, optimizer_engram = _build_engram_optimizer(model)
+
+    latest_ckpt = find_latest_checkpoint(out_path)
+    start_step = 0
+    resumed_from: str | None = None
+    last_saved_step: int | None = None
+    last_ckpt_path: str | None = None
+    if latest_ckpt is not None:
+        state_file = latest_ckpt / "trainer_state.json"
+        if state_file.is_file():
+            raw_meta = json.loads(state_file.read_text(encoding="utf-8"))
+            start_step = int(raw_meta.get("step", 0))
+
+    use_bf16_autocast = device.type == "cuda" and str(dtype).lower() in {"bf16", "bfloat16"}
+    stopped_reason = "completed"
+
+    # Skip pairs already consumed prior to resume, then collect remaining needed pairs.
+    remaining_steps = max(0, total_steps - start_step)
+    needed_pairs = remaining_steps * grad_accum
+    iterator = iter(pairs_iter)
+    if start_step > 0 and needed_pairs > 0:
+        for _ in range(start_step * grad_accum):
+            try:
+                next(iterator)
+            except StopIteration:
+                break
+
+    raw_pairs: list[dict[str, Any]] = []
+    if max_wall_minutes is not None and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0:
+        stopped_reason = "max_wall_minutes"
+    else:
+        for _ in range(needed_pairs):
+            try:
+                raw_pairs.append(next(iterator))
+            except StopIteration:
+                break
+
+    # Precompute frozen reference logprobs under no_grad BEFORE loading a resumed policy
+    # checkpoint into `model`, so the initial SFT `model` (or explicit `ref_model`) is always
+    # used as the frozen reference without duplicating a 7B model in VRAM.
+    cached_pairs: list[tuple[dict[str, Tensor | None], Tensor, Tensor]] = []
+    if raw_pairs and stopped_reason != "max_wall_minutes":
+        ref_src = ref_model if ref_model is not None else model
+        ref_device = _get_model_device(ref_src)
+        ref_use_bf16 = ref_device.type == "cuda" and str(dtype).lower() in {"bf16", "bfloat16"}
+        ref_was_training = ref_src.training
+        ref_src.eval()
+        try:
+            with torch.no_grad():
+                for raw in raw_pairs:
+                    if (
+                        max_wall_minutes is not None
+                        and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0
+                    ):
+                        stopped_reason = "max_wall_minutes"
+                        break
+                    norm_cpu = _normalize_pair(raw, device=torch.device("cpu"))
+                    norm_dev = _move_pair_to_device(norm_cpu, device=ref_device)
+                    assert norm_dev["chosen_ids"] is not None and norm_dev["rejected_ids"] is not None
+                    ref_ctx = (
+                        torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+                        if ref_use_bf16
+                        else nullcontext()
+                    )
+                    with ref_ctx:
+                        ref_c, _ = _compute_sequence_logp(
+                            ref_src,
+                            norm_dev["chosen_ids"],
+                            labels=norm_dev["chosen_labels"],
+                            attention_mask=norm_dev["chosen_mask"],
+                            num_loops=num_loops,
+                        )
+                        ref_r, _ = _compute_sequence_logp(
+                            ref_src,
+                            norm_dev["rejected_ids"],
+                            labels=norm_dev["rejected_labels"],
+                            attention_mask=norm_dev["rejected_mask"],
+                            num_loops=num_loops,
+                        )
+                    cached_pairs.append(
+                        (
+                            norm_cpu,
+                            ref_c.detach().to(device="cpu"),
+                            ref_r.detach().to(device="cpu"),
+                        )
+                    )
+        finally:
+            if ref_was_training:
+                ref_src.train()
+
+    if latest_ckpt is not None:
+        loaded_state = load_checkpoint(
+            ckpt_dir=latest_ckpt,
+            model=model,
+            optimizer_gpu=optimizer_gpu,
+            optimizer_engram=optimizer_engram,
+            prefer_fp32_master=True,
+        )
+        start_step = int(loaded_state.get("step", start_step))
+        resumed_from = str(latest_ckpt)
+        last_saved_step = start_step
+        last_ckpt_path = resumed_from
+        _restore_rng_state(loaded_state)
 
     loss_history: list[float] = []
     dpo_loss_history: list[float] = []
     reward_margin_history: list[float] = []
-    last_ckpt_path: str | None = None
-    last_saved_step: int | None = None
-    stopped_reason = "completed"
-    wall_start = time.monotonic()
-    step = 0
+    step = start_step
+    pair_cursor = 0
 
     model.train()
-    for norm_cpu, ref_c_cpu, ref_r_cpu in cached_pairs:
+    while step < total_steps and stopped_reason != "max_wall_minutes":
         if (
             max_wall_minutes is not None
             and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0
         ):
             stopped_reason = "max_wall_minutes"
             break
-        norm = _move_pair_to_device(norm_cpu, device=device)
-        ref_c = ref_c_cpu.to(device=device)
-        ref_r = ref_r_cpu.to(device=device)
-        assert norm["chosen_ids"] is not None and norm["rejected_ids"] is not None
+        if pair_cursor >= len(cached_pairs):
+            stopped_reason = "data_exhausted"
+            break
+
         optimizer_gpu.zero_grad(set_to_none=True)
         if optimizer_engram is not None:
             optimizer_engram.zero_grad(engram_tables)
 
-        pi_c, z_c = _compute_sequence_logp(
-            model,
-            norm["chosen_ids"],
-            labels=norm["chosen_labels"],
-            attention_mask=norm["chosen_mask"],
-            num_loops=num_loops,
-        )
-        pi_r, z_r = _compute_sequence_logp(
-            model,
-            norm["rejected_ids"],
-            labels=norm["rejected_labels"],
-            attention_mask=norm["rejected_mask"],
-            num_loops=num_loops,
-        )
-        dpo_loss = compute_dpo_loss(pi_c, pi_r, ref_c, ref_r, beta=beta)
-        total_loss = dpo_loss + 0.5 * (z_c + z_r)
+        step_total_loss = 0.0
+        step_dpo_loss = 0.0
+        step_margin = 0.0
+        microbatches_done = 0
 
-        total_loss.backward()
+        for _ in range(grad_accum):
+            if pair_cursor >= len(cached_pairs):
+                break
+            norm_cpu, ref_c_cpu, ref_r_cpu = cached_pairs[pair_cursor]
+            pair_cursor += 1
+            norm = _move_pair_to_device(norm_cpu, device=device)
+            ref_c = ref_c_cpu.to(device=device)
+            ref_r = ref_r_cpu.to(device=device)
+            assert norm["chosen_ids"] is not None and norm["rejected_ids"] is not None
+
+            autocast_ctx = (
+                torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+                if use_bf16_autocast
+                else nullcontext()
+            )
+            with autocast_ctx:
+                pi_c, z_c = _compute_sequence_logp(
+                    model,
+                    norm["chosen_ids"],
+                    labels=norm["chosen_labels"],
+                    attention_mask=norm["chosen_mask"],
+                    num_loops=num_loops,
+                )
+                pi_r, z_r = _compute_sequence_logp(
+                    model,
+                    norm["rejected_ids"],
+                    labels=norm["rejected_labels"],
+                    attention_mask=norm["rejected_mask"],
+                    num_loops=num_loops,
+                )
+                dpo_loss = compute_dpo_loss(pi_c, pi_r, ref_c, ref_r, beta=beta)
+                total_loss = dpo_loss + 0.5 * (z_c + z_r)
+
+            (total_loss / float(grad_accum)).backward()
+            step_dpo_loss += float(dpo_loss.detach().item())
+            step_total_loss += float(total_loss.detach().item())
+            step_margin += float(
+                (float(beta) * ((pi_c - ref_c) - (pi_r - ref_r))).detach().mean().item()
+            )
+            microbatches_done += 1
+
+        if microbatches_done == 0:
+            stopped_reason = "data_exhausted"
+            break
+
+        if microbatches_done != grad_accum:
+            scale = float(grad_accum) / float(microbatches_done)
+            for param in model.parameters():
+                if param.grad is not None:
+                    param.grad.mul_(scale)
+            for mod in model.engram_modules():
+                for queue in mod.sparse_grad_queues:
+                    for q_idx, (indices, grad) in enumerate(queue):
+                        queue[q_idx] = (indices, grad * scale)
+
         torch.nn.utils.clip_grad_norm_(model.parameters(), float(max_grad_norm))
         optimizer_gpu.step()
         if optimizer_engram is not None:
             optimizer_engram.step(engram_tables, lr=float(engram_lr))
         model.update_all_router_biases()
 
-        dpo_val = float(dpo_loss.detach().item())
-        total_val = float(total_loss.detach().item())
-        margin_val = float((float(beta) * ((pi_c - ref_c) - (pi_r - ref_r))).detach().mean().item())
+        inv_mb = 1.0 / float(microbatches_done)
+        dpo_val = step_dpo_loss * inv_mb
+        total_val = step_total_loss * inv_mb
+        margin_val = step_margin * inv_mb
         dpo_loss_history.append(dpo_val)
         loss_history.append(total_val)
         reward_margin_history.append(margin_val)
@@ -273,6 +398,7 @@ def run_dpo(
                     "last_loss": total_val,
                     "last_dpo_loss": dpo_val,
                     "beta": float(beta),
+                    **_snapshot_rng_state(),
                 },
                 save_engram_master=True,
                 keep_last=keep_last,
@@ -295,6 +421,7 @@ def run_dpo(
                 "last_loss": loss_history[-1] if loss_history else None,
                 "last_dpo_loss": dpo_loss_history[-1] if dpo_loss_history else None,
                 "beta": float(beta),
+                **_snapshot_rng_state(),
             },
             save_engram_master=True,
             keep_last=keep_last,
@@ -307,7 +434,9 @@ def run_dpo(
         stopped_reason = "completed" if step >= total_steps else "data_exhausted"
     return {
         "step": step,
-        "steps_run": step,
+        "start_step": start_step,
+        "steps_run": step - start_step,
+        "resumed_from": resumed_from,
         "loss_history": loss_history,
         "dpo_loss_history": dpo_loss_history,
         "reward_margin_history": reward_margin_history,

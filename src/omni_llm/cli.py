@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import os
+import re
 import shutil
 import sys
+import tempfile
+import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
+
+_ENGRAM_TABLE_KEY_RE = re.compile(r"^layer_\d+\.table_\d+$")
+_TOKENIZER_MARKER_FILES: tuple[str, ...] = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "tokenizer.model",
+)
 
 
 def _load_yaml_config(path: str | Path) -> dict[str, Any]:
@@ -88,10 +100,12 @@ def _sync_drive_latest_if_needed(output_dir: Path, drive_dir: Path | None) -> Pa
 
 
 def _load_model_dir(model_dir: str | Path, device: Any, dtype: Any) -> Any:
+    import torch
     from safetensors.torch import load_file
 
     from omni_llm.model.configuration_omni import OmniConfig
     from omni_llm.model.modeling_omni import OmniForCausalLM
+    from omni_llm.training.checkpoint import _load_engram_master_inplace
 
     path = Path(model_dir)
     if not path.is_dir():
@@ -101,16 +115,66 @@ def _load_model_dir(model_dir: str | Path, device: Any, dtype: Any) -> Any:
     model = OmniForCausalLM(cfg)
 
     weights_path = path / "model.safetensors"
+    index_path = path / "model.safetensors.index.json"
     if weights_path.is_file():
         state = load_file(str(weights_path), device="cpu")
-        model.load_state_dict(state, strict=False)
-        model.tie_weights()
+    elif index_path.is_file():
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map = index_data.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Invalid or empty weight_map in {index_path}")
+        state = {}
+        for shard_name in sorted(set(weight_map.values())):
+            shard_path = path / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Missing weight shard referenced by index: {shard_path}")
+            state.update(load_file(str(shard_path), device="cpu"))
+    else:
+        raise FileNotFoundError(
+            f"Missing model weights in {path}: expected model.safetensors or model.safetensors.index.json"
+        )
 
-    engram_path = path / "engram_tables.safetensors"
-    if model.engram_modules() and engram_path.is_file():
-        model.load_engram_tables(load_file(str(engram_path), device="cpu"))
+    incompatible = model.load_state_dict(state, strict=False)
+    tied_keys = getattr(model, "_tied_weights_keys", None)
+    allowed_missing = set(tied_keys.keys()) if isinstance(tied_keys, dict) else set()
+    unexpected_missing = [k for k in incompatible.missing_keys if k not in allowed_missing]
+    unexpected_extra = [k for k in incompatible.unexpected_keys if not _ENGRAM_TABLE_KEY_RE.match(k)]
+    if unexpected_missing or unexpected_extra:
+        raise RuntimeError(
+            f"Incompatible model weights at {path}: "
+            f"missing={unexpected_missing}, unexpected={unexpected_extra}"
+        )
+    model.tie_weights()
+
+    if model.engram_modules():
+        master_path = path / "engram_master_fp32.pt"
+        engram_path = path / "engram_tables.safetensors"
+        if master_path.is_file():
+            master_tensors = torch.load(master_path, map_location="cpu", weights_only=True)
+            _load_engram_master_inplace(model, master_tensors)
+        elif engram_path.is_file():
+            model.load_engram_tables(load_file(str(engram_path), device="cpu"))
+        else:
+            raise FileNotFoundError(
+                f"Missing Engram table files in {path}: expected "
+                f"{master_path.name} or {engram_path.name}"
+            )
 
     return model.to(device=device, dtype=dtype)
+
+
+def _extract_prompt_messages(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return leading messages strictly before the first assistant turn."""
+    prompt_msgs: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            break
+        prompt_msgs.append(msg)
+    return prompt_msgs
+
+
+def _has_tokenizer_files(directory: Path) -> bool:
+    return directory.is_dir() and any((directory / name).is_file() for name in _TOKENIZER_MARKER_FILES)
 
 
 def _load_tokenizer(tokenizer_ref: str) -> Any:
@@ -216,6 +280,7 @@ def _cmd_upcycle(args: argparse.Namespace) -> int:
 def _cmd_train_pretrain(args: argparse.Namespace) -> int:
     from omni_llm.data.streaming import MixedStreamingLoader, get_stage_specs
     from omni_llm.model.configuration_omni import OmniConfig
+    from omni_llm.model.engram import install_canonical_vocab_map
     from omni_llm.model.modeling_omni import OmniForCausalLM
     from omni_llm.training.checkpoint import find_latest_checkpoint
     from omni_llm.training.pretrain import run_pretrain
@@ -240,12 +305,14 @@ def _cmd_train_pretrain(args: argparse.Namespace) -> int:
 
     device = _resolve_device(args.device)
     dtype = _resolve_dtype(str(t_cfg.get("dtype", "bfloat16")), device)
+    is_scratch = False
     if args.init_model_dir:
         model = _load_model_dir(args.init_model_dir, device=device, dtype=dtype)
     elif latest_ckpt is not None:
         model = _load_model_dir(latest_ckpt, device=device, dtype=dtype)
     elif args.init_mode == "scratch":
         model = OmniForCausalLM(OmniConfig.from_yaml(args.config)).to(device=device, dtype=dtype)
+        is_scratch = True
     else:
         raise ValueError(
             "Provide --init-model-dir (or --init-mode scratch) when no checkpoint exists to resume."
@@ -255,21 +322,99 @@ def _cmd_train_pretrain(args: argparse.Namespace) -> int:
     if not tok_ref:
         raise ValueError("--tokenizer is required when --init-model-dir is not provided")
     tokenizer = _load_tokenizer(tok_ref)
+    if is_scratch:
+        install_canonical_vocab_map(model, tokenizer)
 
-    seq_len = int(args.seq_len or t_cfg.get("seq_len") or t_cfg.get("seq_len_initial", 2048))
+    seq_len_initial = int(args.seq_len or t_cfg.get("seq_len") or t_cfg.get("seq_len_initial", 2048))
+    seq_len_final_raw = t_cfg.get("seq_len_final")
+    ext_frac_raw = t_cfg.get("seq_len_extension_start_frac")
     micro_bs = int(t_cfg.get("micro_batch_size", 1))
     specs = get_stage_specs("pretrain")
-    loader = MixedStreamingLoader(specs=specs, tokenizer=tokenizer, seq_len=seq_len, cycle=True)
 
-    result = run_pretrain(
-        model=model,
-        train_iter=_BatchedStream(loader, micro_bs),
-        config=raw_cfg,
-        output_dir=out_dir,
-        max_steps=args.max_steps,
-        max_wall_minutes=args.max_wall_minutes,
-        smoke_benchmark=args.smoke_benchmark,
+    do_two_phase = (
+        args.seq_len is None
+        and not args.smoke_benchmark
+        and seq_len_final_raw is not None
+        and int(seq_len_final_raw) > seq_len_initial
+        and ext_frac_raw is not None
+        and 0.0 < float(ext_frac_raw) < 1.0
     )
+    phase1_steps = int(round(args.max_steps * float(ext_frac_raw))) if do_two_phase else args.max_steps
+
+    if do_two_phase and 0 < phase1_steps < args.max_steps:
+        resumed_step = 0
+        if latest_ckpt is not None and (latest_ckpt / "trainer_state.json").is_file():
+            resumed_step = int(
+                json.loads((latest_ckpt / "trainer_state.json").read_text(encoding="utf-8")).get("step", 0)
+            )
+        wall_start = time.monotonic()
+        phase1_result: dict[str, Any] | None = None
+        if resumed_step < phase1_steps:
+            loader_p1 = MixedStreamingLoader(
+                specs=specs, tokenizer=tokenizer, seq_len=seq_len_initial, cycle=True
+            )
+            phase1_result = run_pretrain(
+                model=model,
+                train_iter=_BatchedStream(loader_p1, micro_bs),
+                config=raw_cfg,
+                output_dir=out_dir,
+                max_steps=phase1_steps,
+                max_wall_minutes=args.max_wall_minutes,
+                smoke_benchmark=False,
+            )
+            if phase1_result.get("stopped_reason") != "completed":
+                _write_json(out_dir / "train_summary.json", phase1_result)
+                print(json.dumps(phase1_result, indent=2, default=str))
+                return 0
+
+        remaining_wall: float | None = None
+        if args.max_wall_minutes is not None:
+            elapsed_min = (time.monotonic() - wall_start) / 60.0
+            remaining_wall = max(0.0, float(args.max_wall_minutes) - elapsed_min)
+
+        seq_len_final = int(seq_len_final_raw)
+        scale_ratio = max(1, seq_len_final // max(1, seq_len_initial))
+        phase2_micro = max(1, micro_bs // scale_ratio)
+        phase2_cfg = {**raw_cfg, "training": dict(t_cfg)}
+        phase2_cfg["training"]["seq_len"] = seq_len_final
+        phase2_cfg["training"]["micro_batch_size"] = phase2_micro
+        base_accum = max(1, int(t_cfg.get("grad_accum_steps", 1)))
+        if micro_bs > phase2_micro:
+            phase2_cfg["training"]["grad_accum_steps"] = base_accum * max(1, micro_bs // phase2_micro)
+
+        loader_p2 = MixedStreamingLoader(
+            specs=specs, tokenizer=tokenizer, seq_len=seq_len_final, cycle=True
+        )
+        result = run_pretrain(
+            model=model,
+            train_iter=_BatchedStream(loader_p2, phase2_micro),
+            config=phase2_cfg,
+            output_dir=out_dir,
+            max_steps=args.max_steps,
+            max_wall_minutes=remaining_wall,
+            smoke_benchmark=False,
+        )
+        result["seq_len_extension"] = {
+            "seq_len_initial": seq_len_initial,
+            "seq_len_final": seq_len_final,
+            "phase1_steps": phase1_steps,
+        }
+        if phase1_result is not None:
+            result["phase1_steps_run"] = phase1_result.get("steps_run", 0)
+    else:
+        loader = MixedStreamingLoader(
+            specs=specs, tokenizer=tokenizer, seq_len=seq_len_initial, cycle=True
+        )
+        result = run_pretrain(
+            model=model,
+            train_iter=_BatchedStream(loader, micro_bs),
+            config=raw_cfg,
+            output_dir=out_dir,
+            max_steps=args.max_steps,
+            max_wall_minutes=args.max_wall_minutes,
+            smoke_benchmark=args.smoke_benchmark,
+        )
+
     _write_json(out_dir / "train_summary.json", result)
     print(json.dumps(result, indent=2, default=str))
     return 0
@@ -351,6 +496,42 @@ def _interleave_weighted_streams(
         yield spec, row
 
 
+def _dpo_pair_margin(row: dict[str, Any]) -> float | None:
+    sc = row.get("score_chosen")
+    sr = row.get("score_rejected")
+    if (
+        isinstance(sc, (int, float))
+        and not isinstance(sc, bool)
+        and isinstance(sr, (int, float))
+        and not isinstance(sr, bool)
+    ):
+        return float(sc) - float(sr)
+    return None
+
+
+def _tokenize_dpo_row(
+    row: dict[str, Any],
+    tokenizer: Any,
+    max_len: int,
+) -> dict[str, Any] | None:
+    from omni_llm.data.templates import tokenize_assistant_only
+
+    chosen = row.get("chosen")
+    rejected = row.get("rejected")
+    if not isinstance(chosen, list) or not isinstance(rejected, list):
+        return None
+    c_tok = tokenize_assistant_only(chosen, tokenizer, max_length=max_len)
+    r_tok = tokenize_assistant_only(rejected, tokenizer, max_length=max_len)
+    if len(c_tok["input_ids"]) < 2 or len(r_tok["input_ids"]) < 2:
+        return None
+    return {
+        "chosen_input_ids": c_tok["input_ids"],
+        "chosen_labels": c_tok["labels"],
+        "rejected_input_ids": r_tok["input_ids"],
+        "rejected_labels": r_tok["labels"],
+    }
+
+
 def _iter_dpo_pairs(
     tokenizer: Any,
     max_len: int,
@@ -358,44 +539,71 @@ def _iter_dpo_pairs(
     specs: Sequence[Any] | None = None,
     loader_fn: Any = None,
     seed: int = 0,
+    margin_filter_min: float | None = None,
+    margin_filter_top_k: int | None = None,
+    margin_buffer_size: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     from omni_llm.data.streaming import get_stage_specs
-    from omni_llm.data.templates import tokenize_assistant_only
 
     stage_specs = specs if specs is not None else get_stage_specs("dpo")
+    min_margin = float(margin_filter_min) if margin_filter_min is not None else None
+    top_k = int(margin_filter_top_k) if margin_filter_top_k is not None else None
+
+    if top_k is not None and top_k > 0:
+        scan_limit = int(margin_buffer_size) if margin_buffer_size is not None else max(top_k * 3, 65_536)
+        heap: list[tuple[float, int, dict[str, Any]]] = []
+        seen = 0
+        for _spec, row in _interleave_weighted_streams(stage_specs, loader_fn=loader_fn, seed=seed):
+            if seen >= scan_limit:
+                break
+            chosen = row.get("chosen")
+            rejected = row.get("rejected")
+            if not isinstance(chosen, list) or not isinstance(rejected, list):
+                continue
+            margin = _dpo_pair_margin(row)
+            if min_margin is not None and margin is not None and margin < min_margin:
+                continue
+            seen += 1
+            score = margin if margin is not None else float("-inf")
+            item = (score, -seen, row)
+            if len(heap) < top_k:
+                heapq.heappush(heap, item)
+            elif score > heap[0][0]:
+                heapq.heapreplace(heap, item)
+
+        selected = sorted(heap, key=lambda entry: (-entry[0], -entry[1]))
+        for _score, _neg_idx, row in selected:
+            pair = _tokenize_dpo_row(row, tokenizer, max_len)
+            if pair is not None:
+                yield pair
+        return
+
     for _spec, row in _interleave_weighted_streams(stage_specs, loader_fn=loader_fn, seed=seed):
-        chosen = row.get("chosen")
-        rejected = row.get("rejected")
-        if not isinstance(chosen, list) or not isinstance(rejected, list):
+        margin = _dpo_pair_margin(row)
+        if min_margin is not None and margin is not None and margin < min_margin:
             continue
-        c_tok = tokenize_assistant_only(chosen, tokenizer, max_length=max_len)
-        r_tok = tokenize_assistant_only(rejected, tokenizer, max_length=max_len)
-        if len(c_tok["input_ids"]) < 2 or len(r_tok["input_ids"]) < 2:
-            continue
-        yield {
-            "chosen_input_ids": c_tok["input_ids"],
-            "chosen_labels": c_tok["labels"],
-            "rejected_input_ids": r_tok["input_ids"],
-            "rejected_labels": r_tok["labels"],
-        }
+        pair = _tokenize_dpo_row(row, tokenizer, max_len)
+        if pair is not None:
+            yield pair
 
 
 def _cmd_train_dpo(args: argparse.Namespace) -> int:
-    from omni_llm.training.checkpoint import find_latest_checkpoint, load_checkpoint
     from omni_llm.training.dpo import run_dpo
 
     raw_cfg = _apply_profile(_load_yaml_config(args.config), args.profile)
     t_cfg = raw_cfg["training"]
+    d_cfg = raw_cfg.get("data") or {}
     out_dir = Path(args.output_dir)
     drive_dir = Path(args.drive_dir) if args.drive_dir else None
     _sync_drive_latest_if_needed(out_dir, drive_dir)
 
     device = _resolve_device(args.device)
-    dtype = _resolve_dtype(str(t_cfg.get("dtype", "bfloat16")), device)
+    dtype_name = str(t_cfg.get("dtype", "bfloat16"))
+    dtype = _resolve_dtype(dtype_name, device)
     model = _load_model_dir(args.model_dir, device=device, dtype=dtype)
-    latest = find_latest_checkpoint(out_dir)
-    if latest is not None:
-        load_checkpoint(latest, model=model, prefer_fp32_master=True)
+
+    ref_model_dir = getattr(args, "ref_model_dir", None)
+    ref_model = _load_model_dir(ref_model_dir, device=device, dtype=dtype) if ref_model_dir else None
 
     tokenizer = _load_tokenizer(args.tokenizer or args.model_dir)
     seq_len = int(t_cfg.get("seq_len", 2048))
@@ -408,18 +616,32 @@ def _cmd_train_dpo(args: argparse.Namespace) -> int:
         else t_cfg.get("save_every", t_cfg.get("checkpoint_every"))
     )
     save_every = int(save_every_raw) if save_every_raw is not None else None
+    opt_name = str(t_cfg.get("optimizer_gpu", "")).lower()
+    use_8bit = bool(t_cfg.get("use_8bit", opt_name == "adamw_8bit"))
+    grad_accum_steps = max(1, int(t_cfg.get("grad_accum_steps", 1)))
+    gradient_checkpointing = bool(t_cfg.get("gradient_checkpointing", False))
 
     result = run_dpo(
         model=model,
-        pairs_iter=_iter_dpo_pairs(tokenizer, max_len=seq_len),
+        pairs_iter=_iter_dpo_pairs(
+            tokenizer,
+            max_len=seq_len,
+            margin_filter_min=d_cfg.get("margin_filter_min"),
+            margin_filter_top_k=d_cfg.get("margin_filter_top_k"),
+        ),
         output_dir=out_dir,
         max_steps=args.max_steps,
         beta=beta,
         lr=lr,
+        ref_model=ref_model,
         num_loops=num_loops,
         engram_lr=float(t_cfg.get("engram_lr", 2e-4)),
         weight_decay=float(t_cfg.get("weight_decay", 0.05)),
         max_grad_norm=float(t_cfg.get("max_grad_norm", 1.0)),
+        grad_accum_steps=grad_accum_steps,
+        use_8bit=use_8bit,
+        gradient_checkpointing=gradient_checkpointing,
+        dtype=dtype_name,
         save_every=save_every,
         keep_last=int(t_cfg.get("keep_last_checkpoints", 2)),
         max_wall_minutes=args.max_wall_minutes,
@@ -437,18 +659,33 @@ def _iter_grpo_prompts(
     specs: Sequence[Any] | None = None,
     loader_fn: Any = None,
     seed: int = 0,
+    mcp_augment_prob: float = 0.25,
 ) -> Iterator[dict[str, Any]]:
-    from omni_llm.data.mcp_augment import normalize_tool_record
+    import random
+
+    from omni_llm.data.mcp_augment import augment_to_mcp_or_skill, normalize_tool_record
     from omni_llm.data.streaming import get_stage_specs
-    from omni_llm.data.templates import format_chat_example
+    from omni_llm.data.templates import format_chat_example, is_tool_holdout
+    from omni_llm.training.verifiers import extract_math_answer
 
     stage_specs = specs if specs is not None else get_stage_specs("grpo")
+    rng = random.Random(seed)
     for spec, row in _interleave_weighted_streams(stage_specs, loader_fn=loader_fn, seed=seed):
         if spec.is_tool:
             norm = normalize_tool_record(spec.name, row)
             if norm is None or not norm.get("messages"):
                 continue
-            prompt_msgs = [m for m in norm["messages"] if m.get("role") != "assistant"][:2]
+            holdout_count = int(getattr(spec, "holdout_count", 0) or 0)
+            if holdout_count > 0:
+                if is_tool_holdout(
+                    norm["id"],
+                    holdout_count=holdout_count,
+                    dataset_size_hint=getattr(spec, "dataset_size_hint", None),
+                ):
+                    continue
+            if mcp_augment_prob > 0.0 and rng.random() < mcp_augment_prob:
+                norm = augment_to_mcp_or_skill(norm, rng, mode="auto")
+            prompt_msgs = _extract_prompt_messages(norm["messages"])
             if not prompt_msgs:
                 continue
             text = format_chat_example(
@@ -466,8 +703,19 @@ def _iter_grpo_prompts(
             }
         else:
             question = row.get("question") or row.get("problem")
-            answer = row.get("answer") or row.get("solution")
-            if not question or not answer:
+            if not question:
+                continue
+            raw_answer = row.get("answer")
+            raw_solution = row.get("solution")
+            if raw_answer is not None and str(raw_answer).strip():
+                answer_str = str(raw_answer)
+                gold = extract_math_answer(answer_str) or answer_str.strip()
+            elif raw_solution is not None and str(raw_solution).strip():
+                # NuminaMath-CoT rows use `solution`; skip rows without an extractable final answer.
+                gold = extract_math_answer(str(raw_solution))
+                if gold is None:
+                    continue
+            else:
                 continue
             text = format_chat_example(
                 [{"role": "user", "content": str(question)}],
@@ -479,12 +727,11 @@ def _iter_grpo_prompts(
             yield {
                 "input_ids": ids,
                 "task": "math",
-                "gold_answer": str(answer),
+                "gold_answer": str(gold),
             }
 
 
 def _cmd_train_grpo(args: argparse.Namespace) -> int:
-    from omni_llm.training.checkpoint import find_latest_checkpoint, load_checkpoint
     from omni_llm.training.grpo import run_grpo
 
     raw_cfg = _apply_profile(_load_yaml_config(args.config), args.profile)
@@ -494,11 +741,12 @@ def _cmd_train_grpo(args: argparse.Namespace) -> int:
     _sync_drive_latest_if_needed(out_dir, drive_dir)
 
     device = _resolve_device(args.device)
-    dtype = _resolve_dtype(str(t_cfg.get("dtype", "bfloat16")), device)
+    dtype_name = str(t_cfg.get("dtype", "bfloat16"))
+    dtype = _resolve_dtype(dtype_name, device)
     model = _load_model_dir(args.model_dir, device=device, dtype=dtype)
-    latest = find_latest_checkpoint(out_dir)
-    if latest is not None:
-        load_checkpoint(latest, model=model, prefer_fp32_master=True)
+
+    ref_model_dir = getattr(args, "ref_model_dir", None)
+    ref_model = _load_model_dir(ref_model_dir, device=device, dtype=dtype) if ref_model_dir else None
 
     tokenizer = _load_tokenizer(args.tokenizer or args.model_dir)
     max_prompt_len = int(t_cfg.get("max_prompt_len", 1024))
@@ -515,6 +763,10 @@ def _cmd_train_grpo(args: argparse.Namespace) -> int:
         else t_cfg.get("save_every", t_cfg.get("checkpoint_every"))
     )
     save_every = int(save_every_raw) if save_every_raw is not None else None
+    opt_name = str(t_cfg.get("optimizer_gpu", "")).lower()
+    use_8bit = bool(t_cfg.get("use_8bit", opt_name == "adamw_8bit"))
+    grad_accum_steps = max(1, int(t_cfg.get("grad_accum_steps", 1)))
+    gradient_checkpointing = bool(t_cfg.get("gradient_checkpointing", False))
 
     result = run_grpo(
         model=model,
@@ -525,6 +777,7 @@ def _cmd_train_grpo(args: argparse.Namespace) -> int:
         kl_coef=kl_coef,
         num_loops=num_loops,
         max_new_tokens=max_new_tokens,
+        ref_model=ref_model,
         lr=lr,
         engram_lr=float(t_cfg.get("engram_lr", 1e-4)),
         weight_decay=float(t_cfg.get("weight_decay", 0.01)),
@@ -532,6 +785,10 @@ def _cmd_train_grpo(args: argparse.Namespace) -> int:
         temperature=float(t_cfg.get("temperature", 0.8)),
         top_p=float(t_cfg.get("top_p", 0.95)),
         max_grad_norm=float(t_cfg.get("max_grad_norm", 1.0)),
+        grad_accum_steps=grad_accum_steps,
+        use_8bit=use_8bit,
+        gradient_checkpointing=gradient_checkpointing,
+        dtype=dtype_name,
         save_every=save_every,
         keep_last=int(t_cfg.get("keep_last_checkpoints", 2)),
         tokenizer=tokenizer,
@@ -541,6 +798,39 @@ def _cmd_train_grpo(args: argparse.Namespace) -> int:
     _write_json(out_dir / "train_summary.json", result)
     print(json.dumps(result, indent=2, default=str))
     return 0
+
+
+def _collect_tool_holdout_examples(
+    max_examples: int = 200,
+    *,
+    specs: Sequence[Any] | None = None,
+    loader_fn: Any = None,
+    seed: int = 0,
+) -> list[dict[str, Any]]:
+    from omni_llm.data.mcp_augment import normalize_tool_record
+    from omni_llm.data.streaming import get_stage_specs
+    from omni_llm.data.templates import is_tool_holdout
+
+    tool_specs = (
+        list(specs)
+        if specs is not None
+        else [s for s in get_stage_specs("sft") if s.is_tool and s.holdout_count > 0]
+    )
+    examples: list[dict[str, Any]] = []
+    for spec, row in _interleave_weighted_streams(tool_specs, loader_fn=loader_fn, seed=seed):
+        norm = normalize_tool_record(spec.name, row)
+        if norm is None or not norm.get("messages"):
+            continue
+        if not is_tool_holdout(
+            norm["id"],
+            holdout_count=spec.holdout_count,
+            dataset_size_hint=spec.dataset_size_hint,
+        ):
+            continue
+        examples.append(norm)
+        if max_examples > 0 and len(examples) >= max_examples:
+            break
+    return examples
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
@@ -565,7 +855,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     model = _load_model_dir(args.model_dir, device=device, dtype=dtype)
     tokenizer = _load_tokenizer(args.tokenizer or args.model_dir)
 
-    specs = get_stage_specs("pretrain")
+    # Restrict Base PPL eval strictly to sources with an explicit holdout or eval split.
+    specs = [s for s in get_stage_specs("pretrain") if s.holdout_docs > 0 or s.eval_split]
     eval_loader = MixedStreamingLoader(
         specs=specs, tokenizer=tokenizer, seq_len=args.seq_len, split_mode="eval"
     )
@@ -597,15 +888,19 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         report["gate_passed"] = gate.passed
         report["gate_failures"] = gate.failures
     else:
-        tool_examples: list[dict[str, Any]] = []
         if args.tool_eval_json:
             tool_examples = json.loads(Path(args.tool_eval_json).read_text(encoding="utf-8"))
             if args.max_tool_examples > 0:
                 tool_examples = tool_examples[: args.max_tool_examples]
+        else:
+            tool_examples = _collect_tool_holdout_examples(max_examples=args.max_tool_examples)
+
+        eval_loops = max(loop_counts)
 
         def _gen(example: dict[str, Any]) -> str:
+            prompt_msgs = _extract_prompt_messages(example.get("messages") or [])
             prompt_text = format_chat_example(
-                example["messages"],
+                prompt_msgs,
                 tools=example.get("tools"),
                 add_generation_prompt=True,
             )
@@ -614,7 +909,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             seq = model.generate_tokens(
                 input_ids=inp,
                 max_new_tokens=args.max_new_tokens,
-                num_loops=loop_counts[-1],
+                num_loops=eval_loops,
                 temperature=0.0,
                 eos_token_id=getattr(tokenizer, "eos_token_id", None),
             )
@@ -637,26 +932,56 @@ def _cmd_pack(args: argparse.Namespace) -> int:
     from omni_llm.export.pack_hf import package_hf_repo
     from omni_llm.training.checkpoint import HF_RELEASE_IGNORE_PATTERNS
 
+    metrics_payload: dict[str, Any] = {}
+    metrics: dict[str, Any] = {}
+    loop_ablation: dict[Any, Any] = {}
+    if args.metrics_json:
+        metrics_payload = json.loads(Path(args.metrics_json).read_text(encoding="utf-8"))
+        metrics = metrics_payload.get("metrics", metrics_payload)
+        loop_ablation = metrics_payload.get("loop_ablation", {})
+
+    allow_unverified = bool(getattr(args, "allow_unverified", False))
+    if args.push and not allow_unverified:
+        if not args.metrics_json or metrics_payload.get("gate_passed") is not True:
+            print(
+                "Pack error: --push blocked because --metrics-json does not have gate_passed=true "
+                "(pass --allow-unverified to override).",
+                file=sys.stderr,
+            )
+            return 1
+
     device = _resolve_device("cpu")
     dtype = _resolve_dtype("float32", device)
     model = _load_model_dir(args.model_dir, device=device, dtype=dtype)
 
-    metrics: dict[str, Any] = {}
-    loop_ablation: dict[Any, Any] = {}
-    if args.metrics_json:
-        payload = json.loads(Path(args.metrics_json).read_text(encoding="utf-8"))
-        metrics = payload.get("metrics", payload)
-        loop_ablation = payload.get("loop_ablation", {})
+    tmp_tok_dir: tempfile.TemporaryDirectory[str] | None = None
+    resolved_tok_dir: Path | None = None
+    try:
+        if args.tokenizer_dir:
+            cand = Path(args.tokenizer_dir)
+            if cand.is_dir():
+                resolved_tok_dir = cand
+            else:
+                tok = _load_tokenizer(str(args.tokenizer_dir))
+                tmp_tok_dir = tempfile.TemporaryDirectory(prefix="omni_pack_tok_")
+                tok.save_pretrained(tmp_tok_dir.name)
+                resolved_tok_dir = Path(tmp_tok_dir.name)
+        elif _has_tokenizer_files(Path(args.model_dir)):
+            resolved_tok_dir = Path(args.model_dir)
 
-    out_dir = package_hf_repo(
-        model=model,
-        output_dir=Path(args.output_dir),
-        stage=args.stage,
-        repo_id=args.repo_id,
-        metrics=metrics,
-        loop_ablation=loop_ablation,
-        tokenizer_dir=Path(args.tokenizer_dir) if args.tokenizer_dir else None,
-    )
+        out_dir = package_hf_repo(
+            model=model,
+            output_dir=Path(args.output_dir),
+            stage=args.stage,
+            repo_id=args.repo_id,
+            metrics=metrics,
+            loop_ablation=loop_ablation,
+            tokenizer_dir=resolved_tok_dir,
+        )
+    finally:
+        if tmp_tok_dir is not None:
+            tmp_tok_dir.cleanup()
+
     print(f"Packaged HF release at {out_dir}")
 
     if args.push:
@@ -752,6 +1077,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dpo = sub.add_parser("train-dpo", help="Run Stage 3a DPO preference alignment")
     p_dpo.add_argument("--config", required=True)
     p_dpo.add_argument("--model-dir", required=True)
+    p_dpo.add_argument("--ref-model-dir", default=None)
     p_dpo.add_argument("--tokenizer", default=None)
     p_dpo.add_argument("--output-dir", required=True)
     p_dpo.add_argument("--drive-dir", default=None)
@@ -768,6 +1094,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_grpo = sub.add_parser("train-grpo", help="Run Stage 3b verifiable GRPO")
     p_grpo.add_argument("--config", required=True)
     p_grpo.add_argument("--model-dir", required=True)
+    p_grpo.add_argument("--ref-model-dir", default=None)
     p_grpo.add_argument("--tokenizer", default=None)
     p_grpo.add_argument("--output-dir", required=True)
     p_grpo.add_argument("--drive-dir", default=None)
@@ -807,6 +1134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--metrics-json", default=None)
     p_pack.add_argument("--tokenizer-dir", default=None)
     p_pack.add_argument("--push", action="store_true")
+    p_pack.add_argument("--allow-unverified", action="store_true")
     p_pack.set_defaults(func=_cmd_pack)
 
     p_mlx = sub.add_parser("export-mlx", help="Export native Apple Silicon MLX bundle")

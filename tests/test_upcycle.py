@@ -289,3 +289,92 @@ def test_step0_parity_gate_finite_and_bounded() -> None:
     res_inf = check_step0_parity(student, [batch], teacher_ppl=teacher_ppl, max_ppl_ratio=2.5)
     assert res_inf["passed"] is False
     assert res_inf["finite_logits"] is False
+
+
+def test_upcycle_from_hf_saves_single_bf16_file_canonical_map_and_tokenizer(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+    from pathlib import Path
+    from safetensors.torch import load_file
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from omni_llm.data.templates import NON_THINKING_CHAT_TEMPLATE
+    from omni_llm.model.upcycle import upcycle_from_hf
+
+    torch.manual_seed(17)
+    config = _make_tiny_config(global_attn_stride=1)
+    teacher = _TinyDenseTeacher(config).eval()
+
+    captured_kwargs: dict = {}
+
+    def _fake_model_from_pretrained(model_id: str, **kwargs):
+        captured_kwargs.update(kwargs)
+        return teacher
+
+    class _FakeSeedTokenizer:
+        eos_token = "<|im_end|>"
+        eos_token_id = 2
+        pad_token = None
+        pad_token_id = None
+        chat_template = None
+
+        def get_vocab(self) -> dict[str, int]:
+            return {
+                "<|pad|>": 0,
+                "<|im_start|>": 1,
+                "<|im_end|>": 2,
+                "Hello": 5,
+                " hello": 9,
+                "HELLO": 12,
+                "world": 15,
+            }
+
+        def save_pretrained(self, save_dir: str) -> None:
+            p = Path(save_dir)
+            (p / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {
+                        "eos_token": self.eos_token,
+                        "pad_token": self.pad_token,
+                        "chat_template": self.chat_template,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (p / "tokenizer.json").write_text('{"version": "1.0"}\n', encoding="utf-8")
+
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", _fake_model_from_pretrained)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeSeedTokenizer())
+
+    out_dir = upcycle_from_hf("fake/dense-seed", config, tmp_path / "upcycled", noise_std=0.0, seed=42)
+
+    assert captured_kwargs.get("dtype") == torch.bfloat16
+    assert "torch_dtype" not in captured_kwargs
+    assert (out_dir / "config.json").is_file()
+    assert (out_dir / "model.safetensors").is_file()
+    assert not (out_dir / "model.safetensors.index.json").exists()
+    assert (out_dir / "engram_tables.safetensors").is_file()
+    assert (out_dir / "tokenizer_config.json").is_file()
+
+    weights = load_file(str(out_dir / "model.safetensors"), device="cpu")
+    assert "embed_tokens.weight" in weights
+    assert "lm_head.weight" not in weights
+    for k, v in weights.items():
+        if v.is_floating_point():
+            assert v.dtype == torch.bfloat16, f"{k} expected bfloat16, got {v.dtype}"
+
+    # Canonical vocab map collapsed Hello / " hello" / HELLO to token id 5.
+    canon = weights["layers.1.engram.canonical_id"]
+    assert canon.dtype == torch.int32
+    assert int(canon[5].item()) == 5
+    assert int(canon[9].item()) == 5
+    assert int(canon[12].item()) == 5
+    assert int(canon[15].item()) == 15
+
+    engram = load_file(str(out_dir / "engram_tables.safetensors"), device="cpu")
+    assert engram and all(t.dtype == torch.bfloat16 for t in engram.values())
+
+    tok_cfg = json.loads((out_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+    assert tok_cfg["chat_template"] == NON_THINKING_CHAT_TEMPLATE
+    assert tok_cfg["pad_token"] == "<|im_end|>"

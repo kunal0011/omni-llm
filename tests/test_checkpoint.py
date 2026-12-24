@@ -333,3 +333,37 @@ def test_sync_checkpoint_hf_excludes_optimizer_files_and_hides_token(
     captured = capsys.readouterr()
     assert secret_token not in captured.out
     assert secret_token not in captured.err
+
+
+def test_checkpoint_encodes_0d_scalar_tensors_and_ignores_trainer_state_on_hf_sync(
+    tmp_path: Path,
+) -> None:
+    from omni_llm.training.checkpoint import HF_RELEASE_IGNORE_PATTERNS
+
+    assert "trainer_state.json" in HF_RELEASE_IGNORE_PATTERNS
+
+    model = _make_tiny_model(seed=23)
+    scalar_int = torch.tensor(42, dtype=torch.int64)
+    scalar_float = torch.tensor(3.14159, dtype=torch.float32)
+
+    ckpt_dir = save_atomic_checkpoint(
+        output_root=tmp_path,
+        step=3,
+        model=model,
+        optimizer_gpu=None,
+        optimizer_engram=None,
+        trainer_state={
+            "step": 3,
+            "scalar_int": scalar_int,
+            "scalar_float": scalar_float,
+        },
+        save_engram_master=True,
+        keep_last=2,
+    )
+
+    loaded = load_checkpoint(ckpt_dir, model=model, prefer_fp32_master=True)
+    assert loaded["scalar_int"].shape == ()
+    assert loaded["scalar_int"].dtype == torch.int64
+    assert int(loaded["scalar_int"].item()) == 42
+    assert loaded["scalar_float"].shape == ()
+    assert torch.allclose(loaded["scalar_float"], scalar_float)

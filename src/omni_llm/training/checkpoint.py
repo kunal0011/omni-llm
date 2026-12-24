@@ -37,6 +37,7 @@ HF_RELEASE_IGNORE_PATTERNS: tuple[str, ...] = (
     "optimizer_*.pt",
     "optimizer_*.bin",
     "engram_master_fp32.pt",
+    "trainer_state.json",
     ".tmp_*",
     ".stale_*",
     "*.tmp",
@@ -87,7 +88,7 @@ def _encode_state(value: Any) -> Any:
     if isinstance(value, Tensor):
         t = value.detach().to(device="cpu").contiguous()
         dtype_name = str(t.dtype)
-        raw_bytes = t.view(torch.uint8).numpy().tobytes()
+        raw_bytes = t.reshape(-1).view(torch.uint8).numpy().tobytes()
         return {
             _TYPE_TAG: "torch_tensor",
             "dtype": dtype_name,
@@ -156,18 +157,19 @@ def _collect_engram_master_fp32(model: OmniForCausalLM) -> dict[str, Tensor]:
 
 
 def _load_engram_master_inplace(model: OmniForCausalLM, tensors: dict[str, Tensor]) -> None:
-    for mod in model.engram_modules():
-        for t_idx in range(mod.tables_per_layer):
-            key = f"layer_{mod.layer_idx}.table_{t_idx}"
-            if key not in tensors:
-                raise KeyError(f"Missing Engram master table key {key!r}")
-            src = tensors[key]
-            dst = mod.master_tables[t_idx]
-            if src.shape != dst.shape:
-                raise ValueError(
-                    f"Shape mismatch for {key!r}: expected {tuple(dst.shape)}, got {tuple(src.shape)}"
-                )
-            dst.copy_(src.detach().to(device="cpu", dtype=dst.dtype))
+    with torch.no_grad():
+        for mod in model.engram_modules():
+            for t_idx in range(mod.tables_per_layer):
+                key = f"layer_{mod.layer_idx}.table_{t_idx}"
+                if key not in tensors:
+                    raise KeyError(f"Missing Engram master table key {key!r}")
+                src = tensors[key]
+                dst = mod.master_tables[t_idx]
+                if src.shape != dst.shape:
+                    raise ValueError(
+                        f"Shape mismatch for {key!r}: expected {tuple(dst.shape)}, got {tuple(src.shape)}"
+                    )
+                dst.copy_(src.detach().to(device="cpu", dtype=dst.dtype))
 
 
 def _list_completed_checkpoints(output_root: Path) -> list[tuple[int, Path]]:

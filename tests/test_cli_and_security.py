@@ -389,3 +389,263 @@ def test_stage1_notebook_guards_upcycled_dir_on_resume() -> None:
     assert "find_latest_checkpoint(STAGE1_DRIVE_DIR)" in train_src
     assert "if resumed_ckpt is None:" in train_src
     assert '"--init-model-dir"' in train_src
+
+
+def test_configuration_omni_has_no_top_level_yaml_import() -> None:
+    import ast
+
+    cfg_path = REPO_ROOT / "src" / "omni_llm" / "model" / "configuration_omni.py"
+    tree = ast.parse(cfg_path.read_text(encoding="utf-8"), filename=str(cfg_path))
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            assert all(alias.name != "yaml" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "yaml"
+
+
+def test_load_model_dir_fails_closed_supports_sharded_and_prefers_fp32_master(tmp_path: Path) -> None:
+    import pytest
+    import torch
+    from safetensors.torch import save_file
+
+    from omni_llm.cli import _load_model_dir
+    from omni_llm.model.configuration_omni import OmniConfig
+    from omni_llm.model.modeling_omni import OmniForCausalLM
+    from omni_llm.training.checkpoint import _collect_tied_skip_keys, save_atomic_checkpoint
+
+    cfg = OmniConfig.from_yaml(REPO_ROOT / "configs" / "tiny.yaml")
+    model = OmniForCausalLM(cfg)
+
+    # Empty dir with only config.json must fail closed with FileNotFoundError.
+    empty_dir = tmp_path / "no_weights"
+    empty_dir.mkdir()
+    cfg.to_json_file(str(empty_dir / "config.json"))
+    with pytest.raises(FileNotFoundError, match="model.safetensors"):
+        _load_model_dir(empty_dir, device=torch.device("cpu"), dtype=torch.float32)
+
+    # Sharded model.safetensors.index.json loads cleanly.
+    sharded_dir = tmp_path / "sharded"
+    sharded_dir.mkdir()
+    cfg.to_json_file(str(sharded_dir / "config.json"))
+    raw_state = model.state_dict()
+    skip_tied = _collect_tied_skip_keys(model, raw_state)
+    keys = [k for k in raw_state.keys() if k not in skip_tied]
+    mid = len(keys) // 2
+    shard_1 = {k: raw_state[k].detach().cpu().contiguous() for k in keys[:mid]}
+    shard_2 = {k: raw_state[k].detach().cpu().contiguous() for k in keys[mid:]}
+    save_file(shard_1, str(sharded_dir / "model-00001-of-00002.safetensors"))
+    save_file(shard_2, str(sharded_dir / "model-00002-of-00002.safetensors"))
+    weight_map = {
+        **{k: "model-00001-of-00002.safetensors" for k in shard_1},
+        **{k: "model-00002-of-00002.safetensors" for k in shard_2},
+    }
+    (sharded_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": weight_map}), encoding="utf-8"
+    )
+    save_file(model.export_engram_bf16(), str(sharded_dir / "engram_tables.safetensors"))
+
+    reloaded_sharded = _load_model_dir(sharded_dir, device=torch.device("cpu"), dtype=torch.float32)
+    assert torch.equal(reloaded_sharded.embed_tokens.weight, model.embed_tokens.weight)
+    assert reloaded_sharded.lm_head.weight is reloaded_sharded.embed_tokens.weight
+
+    # Checkpoint with both engram_master_fp32.pt and engram_tables.safetensors prefers fp32 master.
+    with torch.no_grad():
+        for mod in model.engram_modules():
+            for tbl in mod.master_tables:
+                tbl.fill_(1.0001234)  # sub-bf16 precision delta
+    ckpt_dir = save_atomic_checkpoint(
+        output_root=tmp_path / "ckpt_root",
+        step=1,
+        model=model,
+        optimizer_gpu=None,
+        optimizer_engram=None,
+        trainer_state={"step": 1},
+        save_engram_master=True,
+    )
+    loaded_ckpt = _load_model_dir(ckpt_dir, device=torch.device("cpu"), dtype=torch.float32)
+    expected_fp32 = model.engram_modules()[0].master_tables[0]
+    got_fp32 = loaded_ckpt.engram_modules()[0].master_tables[0]
+    assert torch.equal(got_fp32, expected_fp32)
+
+
+def test_iter_grpo_prompts_extracts_gold_skips_unboxed_numina_and_excludes_tool_holdout() -> None:
+    from omni_llm.cli import _iter_grpo_prompts
+    from omni_llm.data.streaming import DatasetSourceSpec
+    from omni_llm.data.templates import is_tool_holdout
+
+    class _Tok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [1 + (ord(c) % 50) for c in text[:32]]
+
+    holdout_id = next(
+        f"hermes_{i}" for i in range(500) if is_tool_holdout(f"hermes_{i}", holdout_count=50, dataset_size_hint=200)
+    )
+    heldin_id = next(
+        f"hermes_{i}" for i in range(500) if not is_tool_holdout(f"hermes_{i}", holdout_count=50, dataset_size_hint=200)
+    )
+
+    def _make_hermes_row(rec_id: str, user_msg: str) -> dict:
+        return {
+            "id": rec_id,
+            "conversations": [
+                {
+                    "from": "system",
+                    "value": (
+                        '<tools>\n{"type":"function","function":{"name":"lookup","description":"Lookup",'
+                        '"parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}\n</tools>'
+                    ),
+                },
+                {"from": "human", "value": user_msg},
+                {"from": "gpt", "value": '<tool_call>\n{"name": "lookup", "arguments": {"q": "ok"}}\n</tool_call>'},
+            ],
+        }
+
+    specs = [
+        DatasetSourceSpec(name="openai/gsm8k", config="main", weight=0.35, stage="grpo"),
+        DatasetSourceSpec(name="AI-MO/NuminaMath-CoT", weight=0.45, stage="grpo"),
+        DatasetSourceSpec(
+            name="NousResearch/hermes-function-calling-v1",
+            weight=0.20,
+            stage="grpo",
+            is_tool=True,
+            holdout_count=50,
+            dataset_size_hint=200,
+        ),
+    ]
+    rows_by_name = {
+        "openai/gsm8k": [{"question": "What is 6*7?", "answer": "6*7=42\n#### 42"}],
+        "AI-MO/NuminaMath-CoT": [
+            {"problem": "Prove x=x.", "solution": "Trivial proof with no final marker."},
+            {"problem": "Compute 3+4.", "solution": r"We find \boxed{7}."},
+        ],
+        "NousResearch/hermes-function-calling-v1": [
+            _make_hermes_row(holdout_id, "HOLDOUT_LEAK_SENTINEL"),
+            _make_hermes_row(heldin_id, "HELDIN_VALID_QUERY"),
+        ],
+    }
+
+    prompts = list(
+        _iter_grpo_prompts(
+            _Tok(),
+            max_prompt_len=64,
+            specs=specs,
+            loader_fn=lambda s: iter(rows_by_name[s.name]),
+            seed=0,
+            mcp_augment_prob=0.0,
+        )
+    )
+    math_golds = [p["gold_answer"] for p in prompts if p["task"] == "math"]
+    assert sorted(math_golds) == ["42", "7"]
+    tool_prompts = [p for p in prompts if p["task"] == "tool"]
+    assert len(tool_prompts) == 1
+    assert tool_prompts[0]["expected_calls"][0]["name"] == "lookup"
+
+
+def test_iter_dpo_pairs_margin_filtering() -> None:
+    from omni_llm.cli import _iter_dpo_pairs
+    from omni_llm.data.streaming import DatasetSourceSpec
+
+    class _Tok:
+        eos_token_id = 2
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [3 + (ord(c) % 40) for c in text]
+
+    spec = DatasetSourceSpec(name="HuggingFaceH4/ultrafeedback_binarized", weight=1.0, stage="dpo")
+    rows = [
+        {
+            "chosen": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"good_{i}"}],
+            "rejected": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"bad_{i}"}],
+            "score_chosen": float(i + 1),
+            "score_rejected": 1.0,
+        }
+        for i in range(6)
+    ]
+
+    top_pairs = list(
+        _iter_dpo_pairs(
+            _Tok(),
+            max_len=128,
+            specs=[spec],
+            loader_fn=lambda _s: iter(rows),
+            margin_filter_min=2.0,
+            margin_filter_top_k=2,
+            margin_buffer_size=10,
+        )
+    )
+    assert len(top_pairs) == 2
+
+
+def test_cmd_pack_blocks_unverified_push_and_notebooks_pass_tokenizer_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import argparse
+    import omni_llm.cli as cli_mod
+
+    bad_metrics = tmp_path / "bad_eval.json"
+    bad_metrics.write_text(json.dumps({"gate_passed": False, "metrics": {}}), encoding="utf-8")
+
+    pack_args = argparse.Namespace(
+        model_dir=str(tmp_path),
+        output_dir=str(tmp_path / "out"),
+        stage="base",
+        repo_id="org/test",
+        metrics_json=str(bad_metrics),
+        tokenizer_dir=None,
+        push=True,
+        allow_unverified=False,
+    )
+    assert cli_mod._cmd_pack(pack_args) == 1
+
+    # Both notebooks pass --tokenizer-dir on omni-llm pack, and stage2_3 handles missing TOOL_EVAL_JSON.
+    nb1 = json.loads(NOTEBOOKS[0].read_text(encoding="utf-8"))
+    nb1_eval = {c["id"]: "".join(c["source"]) for c in nb1["cells"]}["s1-eval-and-promote"]
+    assert '"--tokenizer-dir"' in nb1_eval
+
+    nb2 = json.loads(NOTEBOOKS[1].read_text(encoding="utf-8"))
+    nb2_eval = {c["id"]: "".join(c["source"]) for c in nb2["cells"]}["s23-eval-and-promote"]
+    assert '"--tokenizer-dir"' in nb2_eval
+    assert "if TOOL_EVAL_JSON.is_file():" in nb2_eval
+
+
+def test_extract_prompt_messages_and_collect_tool_holdout() -> None:
+    from omni_llm.cli import _collect_tool_holdout_examples, _extract_prompt_messages
+    from omni_llm.data.streaming import DatasetSourceSpec
+    from omni_llm.data.templates import is_tool_holdout
+
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "call weather"},
+        {"role": "assistant", "content": '<tool_call>{"name": "weather", "arguments": {}}</tool_call>'},
+        {"role": "tool", "content": '{"temp": 70}'},
+        {"role": "assistant", "content": "70F"},
+    ]
+    sliced = _extract_prompt_messages(msgs)
+    assert [m["role"] for m in sliced] == ["system", "user"]
+    assert all("<tool_call>" not in m["content"] for m in sliced)
+
+    spec = DatasetSourceSpec(
+        name="NousResearch/hermes-function-calling-v1",
+        weight=1.0,
+        stage="sft",
+        is_tool=True,
+        holdout_count=50,
+        dataset_size_hint=200,
+    )
+    rows = [
+        {
+            "id": f"rec_{i}",
+            "conversations": [
+                {"from": "human", "value": f"hi {i}"},
+                {"from": "gpt", "value": f"hello {i}"},
+            ],
+        }
+        for i in range(40)
+    ]
+    holdouts = _collect_tool_holdout_examples(
+        max_examples=10,
+        specs=[spec],
+        loader_fn=lambda _s: iter(rows),
+    )
+    assert holdouts
+    assert all(is_tool_holdout(ex["id"], holdout_count=50, dataset_size_hint=200) for ex in holdouts)

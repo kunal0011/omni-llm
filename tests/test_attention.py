@@ -175,3 +175,24 @@ def test_logical_kv_cache_isolation_and_decode_parity() -> None:
 
             cat_out = torch.cat(decoded, dim=1)
         assert torch.allclose(cat_out, full_out, atol=1e-4)
+
+
+def test_rotary_embedding_preserves_fp32_and_no_register_buffer_in_forward(monkeypatch) -> None:
+    rope = RotaryEmbedding(head_dim=16, max_position_embeddings=32, theta=1_000_000.0)
+    rope = rope.to(dtype=torch.bfloat16)
+
+    assert rope.inv_freq.dtype == torch.float32
+    assert rope._cos_cached.dtype == torch.float32
+    assert rope._sin_cached.dtype == torch.float32
+
+    def _forbid_register_buffer(*args, **kwargs):
+        raise AssertionError("register_buffer must not be called inside RotaryEmbedding.forward")
+
+    monkeypatch.setattr(rope, "register_buffer", _forbid_register_buffer)
+
+    cos, sin = rope(seq_len=48, offset=0, device="cpu", dtype=torch.bfloat16)
+    assert cos.shape == (48, 16)
+    assert sin.shape == (48, 16)
+    assert cos.dtype == torch.bfloat16
+    assert rope.inv_freq.dtype == torch.float32
+    assert rope._cos_cached.shape[0] >= 48

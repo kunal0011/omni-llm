@@ -73,6 +73,29 @@ def build_canonical_vocab_map(vocab: dict[str, int], pad_id: int = 0) -> torch.T
     return canonical_map
 
 
+def install_canonical_vocab_map(model: Any, tokenizer: Any) -> bool:
+    """Compute and install the canonical vocab map on all Engram modules of ``model``."""
+    engram_mods = model.engram_modules() if hasattr(model, "engram_modules") else []
+    if not engram_mods or tokenizer is None or not hasattr(tokenizer, "get_vocab"):
+        return False
+    vocab = tokenizer.get_vocab()
+    if not isinstance(vocab, dict) or not vocab:
+        return False
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    pad_int = int(pad_id) if isinstance(pad_id, int) and pad_id >= 0 else 0
+    canon_map = build_canonical_vocab_map(vocab, pad_id=pad_int)
+    vocab_size = int(getattr(model.config, "vocab_size", canon_map.shape[0]))
+    if canon_map.shape[0] < vocab_size:
+        full_map = torch.arange(vocab_size, dtype=torch.int32)
+        full_map[: canon_map.shape[0]] = canon_map
+        canon_map = full_map
+    elif canon_map.shape[0] > vocab_size:
+        canon_map = canon_map[:vocab_size]
+    for mod in engram_mods:
+        mod.set_canonical_vocab_map(canon_map)
+    return True
+
+
 def compute_ngram_hashes(
     canonical_ids: Tensor,
     orders: Sequence[int],
@@ -526,15 +549,18 @@ class EngramMemoryModule(nn.Module):
 
     def load_bf16_tables(self, tensors: dict[str, Tensor]) -> None:
         """Restore CPU ``master_tables`` in ``engram_master_dtype`` from exported tensors."""
-        for t in range(self.tables_per_layer):
-            key = f"layer_{self.layer_idx}.table_{t}"
-            if key not in tensors:
-                raise KeyError(f"Missing Engram table key {key!r}")
-            src = tensors[key]
-            expected_shape = self.master_tables[t].shape
-            if src.shape != expected_shape:
-                raise ValueError(
-                    f"Shape mismatch for {key!r}: expected {tuple(expected_shape)}, "
-                    f"got {tuple(src.shape)}"
+        with torch.no_grad():
+            for t in range(self.tables_per_layer):
+                key = f"layer_{self.layer_idx}.table_{t}"
+                if key not in tensors:
+                    raise KeyError(f"Missing Engram table key {key!r}")
+                src = tensors[key]
+                expected_shape = self.master_tables[t].shape
+                if src.shape != expected_shape:
+                    raise ValueError(
+                        f"Shape mismatch for {key!r}: expected {tuple(expected_shape)}, "
+                        f"got {tuple(src.shape)}"
+                    )
+                self.master_tables[t].copy_(
+                    src.detach().to(device="cpu", dtype=self.master_tables[t].dtype)
                 )
-            self.master_tables[t].copy_(src.detach().to(device="cpu"))

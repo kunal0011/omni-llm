@@ -414,3 +414,35 @@ def test_tool_spec_name_without_is_tool_flag_requires_dataset_size_hint() -> Non
             spec=tool_spec,
         )
 
+
+def test_packed_stream_skips_all_ignore_index_chunks() -> None:
+    from omni_llm.data.templates import IGNORE_INDEX
+
+    tok = _WordTokenizer(eos_token_id=2)
+    long_prompt = " ".join(f"word{i}" for i in range(40))
+    rows = [
+        {
+            "messages": [
+                {"role": "user", "content": long_prompt},
+                {"role": "assistant", "content": "truncated away"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "short reply ok alpha beta"},
+            ]
+        },
+    ]
+    stream = PackedSequenceStream(
+        source=lambda: iter(rows),
+        tokenizer=tok,
+        seq_len=16,
+        column="messages",
+        drop_last=False,
+    )
+    chunks = list(stream)
+    assert len(chunks) >= 1
+    for chunk in chunks:
+        assert any(int(v) != IGNORE_INDEX for v in chunk["labels"][1:].tolist())
+

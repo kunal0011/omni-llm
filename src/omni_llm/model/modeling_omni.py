@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -277,6 +278,54 @@ class OmniForCausalLM(PreTrainedModel, GenerationMixin):
         for mod in self.engram_modules():
             mod.load_bf16_tables(tensors)
 
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: Any,
+        *model_args: Any,
+        **kwargs: Any,
+    ) -> OmniForCausalLM:
+        """Load backbone weights via ``PreTrainedModel.from_pretrained`` and restore Engram tables."""
+        model = super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
+        if pretrained_model_name_or_path is None or not model.engram_modules():
+            return model
+
+        engram_file: Path | None = None
+        subfolder = kwargs.get("subfolder")
+        local_root = Path(str(pretrained_model_name_or_path))
+        if local_root.is_dir():
+            search_dir = local_root / subfolder if subfolder else local_root
+            candidate = search_dir / "engram_tables.safetensors"
+            if candidate.is_file():
+                engram_file = candidate
+        else:
+            from huggingface_hub import hf_hub_download
+            from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
+
+            dl_kwargs: dict[str, Any] = {}
+            for key in ("revision", "cache_dir", "subfolder", "local_files_only"):
+                if key in kwargs and kwargs[key] is not None:
+                    dl_kwargs[key] = kwargs[key]
+            token = kwargs.get("token", kwargs.get("use_auth_token"))
+            if token is not None:
+                dl_kwargs["token"] = token
+            try:
+                resolved = hf_hub_download(
+                    repo_id=str(pretrained_model_name_or_path),
+                    filename="engram_tables.safetensors",
+                    **dl_kwargs,
+                )
+                engram_file = Path(resolved)
+            except (EntryNotFoundError, LocalEntryNotFoundError, FileNotFoundError):
+                engram_file = None
+
+        if engram_file is not None and engram_file.is_file():
+            from safetensors.torch import load_file
+
+            model.load_engram_tables(load_file(str(engram_file), device="cpu"))
+
+        return model
+
     def update_all_router_biases(self, gamma: float | None = None) -> None:
         for layer in self.layers:
             layer.mlp.update_expert_bias(gamma=gamma)
@@ -430,11 +479,14 @@ class OmniForCausalLM(PreTrainedModel, GenerationMixin):
         if labels is not None:
             shift_logits = logits[:, :-1, :].contiguous().float()
             shift_labels = labels[:, 1:].contiguous()
-            lm_loss = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-                ignore_index=-100,
-            )
+            if (shift_labels != -100).any():
+                lm_loss = F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.size(-1)),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                )
+            else:
+                lm_loss = shift_logits.sum() * 0.0
             loss = lm_loss + total_z_loss.to(lm_loss.dtype)
 
         if not return_dict:
