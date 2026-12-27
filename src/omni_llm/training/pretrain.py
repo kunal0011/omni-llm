@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import time
 from collections.abc import Callable
@@ -275,155 +276,164 @@ def _run_training_loop(
     lm_loss_history: list[float] = []
     aux_z_loss_history: list[float] = []
     tokens_processed = 0
+    steady_tokens = 0
+    steady_start: float | None = None
     last_ckpt_path: str | None = resumed_from
     stopped_reason = "completed"
+    log_every = int(_resolve_cfg(config, "log_every", 1 if smoke_benchmark else 10))
     wall_start = time.monotonic()
 
-    while step < total_steps:
-        if max_wall_minutes is not None and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0:
-            if last_saved_step != step:
-                trainer_state = _build_trainer_state(
-                    step,
-                    stage,
-                    train_iter,
-                    loss_history[-1] if loss_history else None,
-                )
-                saved = _save_and_maybe_sync(
-                    out_path,
-                    step,
-                    model,
-                    optimizer_gpu,
-                    optimizer_engram,
-                    trainer_state,
-                    keep_last,
-                    drive_dir,
-                )
-                last_ckpt_path = str(saved)
-                last_saved_step = step
-            stopped_reason = "max_wall_minutes"
-            break
-
-        num_loops = loop_fn(step, total_steps)
-        optimizer_gpu.zero_grad(set_to_none=True)
-        if optimizer_engram is not None:
-            optimizer_engram.zero_grad(engram_tables)
-
-        step_loss = 0.0
-        step_lm_loss = 0.0
-        step_z_loss = 0.0
-        microbatches_done = 0
-
-        for _ in range(grad_accum_steps):
-            try:
-                raw_batch = next(batch_iter)
-            except StopIteration:
-                stopped_reason = "data_exhausted"
+    try:
+        while step < total_steps:
+            if max_wall_minutes is not None and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0:
+                if last_saved_step != step:
+                    trainer_state = _build_trainer_state(
+                        step,
+                        stage,
+                        train_iter,
+                        loss_history[-1] if loss_history else None,
+                    )
+                    saved = _save_and_maybe_sync(
+                        out_path,
+                        step,
+                        model,
+                        optimizer_gpu,
+                        optimizer_engram,
+                        trainer_state,
+                        keep_last,
+                        drive_dir,
+                    )
+                    last_ckpt_path = str(saved)
+                    last_saved_step = step
+                stopped_reason = "max_wall_minutes"
                 break
 
-            input_ids, attention_mask, labels = _prepare_batch(
-                raw_batch,
-                device=device,
-                require_labels=require_labels,
-            )
-            autocast_ctx = (
-                torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
-                if use_bf16_autocast
-                else nullcontext()
-            )
-            with autocast_ctx:
-                outputs: OmniCausalLMOutput = exec_model(
-                    input_ids=input_ids,
-                    attention_mask=attention_mask,
-                    labels=labels,
-                    num_loops=num_loops,
+            num_loops = loop_fn(step, total_steps)
+            step_t0 = time.monotonic()
+            optimizer_gpu.zero_grad(set_to_none=True)
+            if optimizer_engram is not None:
+                optimizer_engram.zero_grad(engram_tables)
+
+            step_loss = 0.0
+            step_lm_loss = 0.0
+            step_z_loss = 0.0
+            step_tokens = 0
+            microbatches_done = 0
+
+            for _ in range(grad_accum_steps):
+                try:
+                    raw_batch = next(batch_iter)
+                except StopIteration:
+                    stopped_reason = "data_exhausted"
+                    break
+
+                input_ids, attention_mask, labels = _prepare_batch(
+                    raw_batch,
+                    device=device,
+                    require_labels=require_labels,
                 )
-                assert outputs.loss is not None
-                # outputs.loss already equals lm_loss + aux_z_loss (do not add aux_z_loss again).
-                loss = outputs.loss
-
-            (loss / float(grad_accum_steps)).backward()
-            step_loss += float(loss.detach().float().item())
-            if outputs.lm_loss is not None:
-                step_lm_loss += float(outputs.lm_loss.detach().float().item())
-            if outputs.aux_z_loss is not None:
-                step_z_loss += float(outputs.aux_z_loss.detach().float().item())
-            tokens_processed += int(input_ids.numel())
-            microbatches_done += 1
-
-        if microbatches_done == 0:
-            if last_saved_step != step:
-                trainer_state = _build_trainer_state(
-                    step,
-                    stage,
-                    train_iter,
-                    loss_history[-1] if loss_history else None,
+                autocast_ctx = (
+                    torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+                    if use_bf16_autocast
+                    else nullcontext()
                 )
-                saved = _save_and_maybe_sync(
-                    out_path,
-                    step,
-                    model,
-                    optimizer_gpu,
-                    optimizer_engram,
-                    trainer_state,
-                    keep_last,
-                    drive_dir,
-                )
-                last_ckpt_path = str(saved)
-                last_saved_step = step
-            break
+                with autocast_ctx:
+                    outputs: OmniCausalLMOutput = exec_model(
+                        input_ids=input_ids,
+                        attention_mask=attention_mask,
+                        labels=labels,
+                        num_loops=num_loops,
+                    )
+                    assert outputs.loss is not None
+                    # outputs.loss already equals lm_loss + aux_z_loss (do not add aux_z_loss again).
+                    loss = outputs.loss
 
-        if microbatches_done != grad_accum_steps:
-            scale = float(grad_accum_steps) / float(microbatches_done)
-            for param in model.parameters():
-                if param.grad is not None:
-                    param.grad.mul_(scale)
-            for mod in model.engram_modules():
-                for queue in mod.sparse_grad_queues:
-                    for q_idx, (indices, grad) in enumerate(queue):
-                        queue[q_idx] = (indices, grad * scale)
+                (loss / float(grad_accum_steps)).backward()
+                step_loss += float(loss.detach().float().item())
+                if outputs.lm_loss is not None:
+                    step_lm_loss += float(outputs.lm_loss.detach().float().item())
+                if outputs.aux_z_loss is not None:
+                    step_z_loss += float(outputs.aux_z_loss.detach().float().item())
+                mb_tokens = int(input_ids.numel())
+                step_tokens += mb_tokens
+                tokens_processed += mb_tokens
+                microbatches_done += 1
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+            if microbatches_done == 0:
+                if last_saved_step != step:
+                    trainer_state = _build_trainer_state(
+                        step,
+                        stage,
+                        train_iter,
+                        loss_history[-1] if loss_history else None,
+                    )
+                    saved = _save_and_maybe_sync(
+                        out_path,
+                        step,
+                        model,
+                        optimizer_gpu,
+                        optimizer_engram,
+                        trainer_state,
+                        keep_last,
+                        drive_dir,
+                    )
+                    last_ckpt_path = str(saved)
+                    last_saved_step = step
+                break
 
-        cur_lr = get_cosine_lr(
-            step=step,
-            total_steps=total_steps,
-            warmup_steps=warmup_steps,
-            max_lr=max_lr,
-            min_lr=min_lr,
-        )
-        for group in optimizer_gpu.param_groups:
-            group["lr"] = cur_lr
-        lr_scale = (cur_lr / max_lr) if max_lr > 0.0 else 1.0
-        cur_engram_lr = engram_lr * lr_scale
+            if microbatches_done != grad_accum_steps:
+                scale = float(grad_accum_steps) / float(microbatches_done)
+                for param in model.parameters():
+                    if param.grad is not None:
+                        param.grad.mul_(scale)
+                for mod in model.engram_modules():
+                    for queue in mod.sparse_grad_queues:
+                        for q_idx, (indices, grad) in enumerate(queue):
+                            queue[q_idx] = (indices, grad * scale)
 
-        optimizer_gpu.step()
-        if optimizer_engram is not None:
-            optimizer_engram.step(engram_tables, lr=cur_engram_lr)
-        model.update_all_router_biases()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
 
-        inv_mb = 1.0 / float(microbatches_done)
-        loss_history.append(step_loss * inv_mb)
-        lm_loss_history.append(step_lm_loss * inv_mb)
-        aux_z_loss_history.append(step_z_loss * inv_mb)
-        step += 1
-
-        if save_every is not None and save_every > 0 and step % save_every == 0:
-            trainer_state = _build_trainer_state(step, stage, train_iter, loss_history[-1])
-            saved = _save_and_maybe_sync(
-                out_path,
-                step,
-                model,
-                optimizer_gpu,
-                optimizer_engram,
-                trainer_state,
-                keep_last,
-                drive_dir,
+            cur_lr = get_cosine_lr(
+                step=step,
+                total_steps=total_steps,
+                warmup_steps=warmup_steps,
+                max_lr=max_lr,
+                min_lr=min_lr,
             )
-            last_ckpt_path = str(saved)
-            last_saved_step = step
+            for group in optimizer_gpu.param_groups:
+                group["lr"] = cur_lr
+            lr_scale = (cur_lr / max_lr) if max_lr > 0.0 else 1.0
+            cur_engram_lr = engram_lr * lr_scale
 
-        if stopped_reason == "data_exhausted":
-            if last_saved_step != step:
+            optimizer_gpu.step()
+            if optimizer_engram is not None:
+                optimizer_engram.step(engram_tables, lr=cur_engram_lr)
+            model.update_all_router_biases()
+
+            step_dt = max(time.monotonic() - step_t0, 1e-9)
+            if (step - start_step) == 0:
+                steady_start = time.monotonic()
+            else:
+                steady_tokens += step_tokens
+
+            inv_mb = 1.0 / float(microbatches_done)
+            mean_loss = step_loss * inv_mb
+            mean_lm = step_lm_loss * inv_mb
+            loss_history.append(mean_loss)
+            lm_loss_history.append(mean_lm)
+            aux_z_loss_history.append(step_z_loss * inv_mb)
+            step += 1
+
+            if log_every > 0 and (step == start_step + 1 or step % log_every == 0 or step == total_steps):
+                step_tps = float(step_tokens) / step_dt
+                print(
+                    f"[{stage}] step={step}/{total_steps} loops={num_loops} "
+                    f"loss={mean_loss:.4f} lm={mean_lm:.4f} tok/s={step_tps:.0f} "
+                    f"lr={cur_lr:.2e} dt={step_dt:.1f}s",
+                    flush=True,
+                )
+
+            if save_every is not None and save_every > 0 and step % save_every == 0:
                 trainer_state = _build_trainer_state(step, stage, train_iter, loss_history[-1])
                 saved = _save_and_maybe_sync(
                     out_path,
@@ -437,29 +447,53 @@ def _run_training_loop(
                 )
                 last_ckpt_path = str(saved)
                 last_saved_step = step
-            break
 
-    if step > start_step and last_saved_step != step:
-        trainer_state = _build_trainer_state(
-            step,
-            stage,
-            train_iter,
-            loss_history[-1] if loss_history else None,
-        )
-        saved = _save_and_maybe_sync(
-            out_path,
-            step,
-            model,
-            optimizer_gpu,
-            optimizer_engram,
-            trainer_state,
-            keep_last,
-            drive_dir,
-        )
-        last_ckpt_path = str(saved)
-        last_saved_step = step
+            if stopped_reason == "data_exhausted":
+                if last_saved_step != step:
+                    trainer_state = _build_trainer_state(step, stage, train_iter, loss_history[-1])
+                    saved = _save_and_maybe_sync(
+                        out_path,
+                        step,
+                        model,
+                        optimizer_gpu,
+                        optimizer_engram,
+                        trainer_state,
+                        keep_last,
+                        drive_dir,
+                    )
+                    last_ckpt_path = str(saved)
+                    last_saved_step = step
+                break
+
+        if step > start_step and last_saved_step != step:
+            trainer_state = _build_trainer_state(
+                step,
+                stage,
+                train_iter,
+                loss_history[-1] if loss_history else None,
+            )
+            saved = _save_and_maybe_sync(
+                out_path,
+                step,
+                model,
+                optimizer_gpu,
+                optimizer_engram,
+                trainer_state,
+                keep_last,
+                drive_dir,
+            )
+            last_ckpt_path = str(saved)
+            last_saved_step = step
+    finally:
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     elapsed_seconds = max(time.monotonic() - wall_start, 1e-9)
+    if (step - start_step) >= 2 and steady_start is not None and steady_tokens > 0:
+        steady_elapsed = max(time.monotonic() - steady_start, 1e-9)
+        measured_tps = float(steady_tokens) / steady_elapsed
+    else:
+        measured_tps = float(tokens_processed) / elapsed_seconds
     result: dict[str, Any] = {
         "step": step,
         "start_step": start_step,
@@ -479,7 +513,7 @@ def _run_training_loop(
         cu_per_hour = float(_resolve_cfg(config, "compute_units_per_hour", DEFAULT_H100_CU_PER_HOUR))
         cu_cap = float(_resolve_cfg(config, "cu_cap", DEFAULT_CU_CAP))
         target_tokens = int(_resolve_cfg(config, "target_tokens", max(tokens_processed, 1)))
-        tokens_per_sec = float(tokens_processed) / elapsed_seconds
+        tokens_per_sec = measured_tps
         projected_hours = (float(target_tokens) / max(tokens_per_sec, 1e-9)) / 3600.0
         projected_cu = projected_hours * cu_per_hour
         within_budget = projected_cu <= cu_cap
@@ -491,6 +525,15 @@ def _run_training_loop(
         result["projected_cu"] = projected_cu
         result["within_budget"] = within_budget
         result["fallback_steps"] = fallback_steps
+        summary_path = out_path / "train_summary.json"
+        out_path.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8")
+        print(
+            f"[smoke] steady_tok/s={tokens_per_sec:.0f} cu/hr={cu_per_hour:.1f} "
+            f"target_tokens={target_tokens} projected_hours={projected_hours:.1f} "
+            f"projected_cu={projected_cu:.1f} cu_cap={cu_cap:.1f} within_budget={within_budget}",
+            flush=True,
+        )
         if bool(_resolve_cfg(config, "enforce_cu_cap", False)) and not within_budget:
             raise RuntimeError(
                 f"Projected compute ({projected_cu:.2f} CU) exceeds cu_cap ({cu_cap:.2f} CU). "

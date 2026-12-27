@@ -246,6 +246,76 @@ class HostOffloadedEmbeddingFn(torch.autograd.Function):
         return anchor_grad, None, None, None, None, None
 
 
+class BatchedHostOffloadedEmbeddingFn(torch.autograd.Function):
+    """Single H2D + single D2H transfer for all Engram tables of one injection layer."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        dummy_grad_anchor: Tensor,
+        hash_indices_list: list[Tensor],
+        master_tables: list[Tensor],
+        grad_queues: list[list[tuple[Tensor, Tensor]]] | None = None,
+        out_dtype: torch.dtype | None = None,
+    ) -> Tensor:
+        target_device = dummy_grad_anchor.device
+        target_dtype = dummy_grad_anchor.dtype if out_dtype is None else out_dtype
+        num_tables = len(master_tables)
+        orig_shape = hash_indices_list[0].shape
+        embed_dim = master_tables[0].shape[1]
+
+        unique_idxs: list[Tensor] = []
+        inverses: list[Tensor] = []
+        row_chunks: list[Tensor] = []
+
+        for t in range(num_tables):
+            flat_idx_cpu = hash_indices_list[t].detach().reshape(-1).to(device="cpu", dtype=torch.int64)
+            u_idx, inv = torch.unique(flat_idx_cpu, return_inverse=True)
+            unique_idxs.append(u_idx)
+            inverses.append(inv)
+            u_rows = master_tables[t].index_select(0, u_idx).to(dtype=target_dtype)
+            row_chunks.append(u_rows.index_select(0, inv))
+
+        cat_cpu = torch.cat(row_chunks, dim=-1).contiguous()
+        if target_device.type == "cuda":
+            out_dev = cat_cpu.pin_memory().to(target_device, non_blocking=True)
+        else:
+            out_dev = cat_cpu.to(device=target_device)
+
+        ctx.unique_idxs = unique_idxs
+        ctx.inverses = inverses
+        ctx.grad_queues = grad_queues
+        ctx.embed_dim = embed_dim
+        ctx.num_tables = num_tables
+        ctx.anchor_shape = dummy_grad_anchor.shape
+        ctx.anchor_dtype = dummy_grad_anchor.dtype
+        ctx.anchor_device = dummy_grad_anchor.device
+        return out_dev.reshape(*orig_shape, num_tables * embed_dim)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: Tensor):  # type: ignore[override]
+        if ctx.grad_queues is not None:
+            grad_cpu = grad_output.detach().reshape(-1, ctx.num_tables * ctx.embed_dim).float()
+            if grad_cpu.device.type != "cpu":
+                grad_cpu = grad_cpu.to("cpu", non_blocking=False)
+            head_grads = grad_cpu.split(ctx.embed_dim, dim=-1)
+            for t in range(ctx.num_tables):
+                u_idx = ctx.unique_idxs[t]
+                inv = ctx.inverses[t]
+                u_grad = torch.zeros((int(u_idx.numel()), ctx.embed_dim), dtype=torch.float32)
+                u_grad.index_add_(0, inv, head_grads[t])
+                ctx.grad_queues[t].append((u_idx, u_grad))
+
+        anchor_grad: Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            anchor_grad = torch.zeros(
+                ctx.anchor_shape,
+                dtype=ctx.anchor_dtype,
+                device=ctx.anchor_device,
+            )
+        return anchor_grad, None, None, None, None
+
+
 class RowWiseCPUAdagrad:
     """CPU row-wise Adagrad optimizer for host-offloaded fp32 Engram master tables.
 
@@ -510,18 +580,13 @@ class EngramMemoryModule(nn.Module):
             dtype=hidden_states.dtype,
             requires_grad=record_grads,
         )
-        chunks = [
-            HostOffloadedEmbeddingFn.apply(
-                anchor,
-                hash_indices[t],
-                self.master_tables[t],
-                self.sparse_grad_queues[t] if record_grads else None,
-                hidden_states.dtype,
-                None,
-            )
-            for t in range(self.tables_per_layer)
-        ]
-        e_t = torch.cat(chunks, dim=-1)
+        e_t = BatchedHostOffloadedEmbeddingFn.apply(
+            anchor,
+            hash_indices,
+            self.master_tables,
+            self.sparse_grad_queues if record_grads else None,
+            hidden_states.dtype,
+        )
 
         k = self.w_k(e_t)
         v = self.w_v(e_t)

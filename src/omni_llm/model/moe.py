@@ -147,23 +147,43 @@ class PairedSparseMoE(nn.Module):
         z_loss = self.router_z_loss_coef * torch.logsumexp(logits_f32, dim=-1).pow(2).mean()
         selected_indices, selected_weights = self._route(logits_f32, slot)
 
+        flat_experts = selected_indices.reshape(-1)
+        flat_weights = selected_weights.reshape(-1)
+        flat_tokens = torch.arange(num_tokens, device=flat_x.device).repeat_interleave(
+            selected_indices.shape[1]
+        )
+
+        # Single sort + single bincount + single host split-size read (replaces 16 torch.nonzero syncs).
+        order = torch.argsort(flat_experts, stable=False)
+        sorted_experts = flat_experts.index_select(0, order)
+        sorted_tokens = flat_tokens.index_select(0, order)
+        sorted_weights = flat_weights.index_select(0, order)
+        counts = torch.bincount(sorted_experts, minlength=self.num_experts)
+
         if self.training:
             with torch.no_grad():
-                counts = torch.bincount(
-                    selected_indices.reshape(-1),
-                    minlength=self.num_experts,
-                ).to(self._expert_counts.dtype)
-                self._expert_counts[slot].add_(counts)
+                self._expert_counts[slot].add_(counts.to(self._expert_counts.dtype))
                 self._token_counts[slot].add_(int(num_tokens))
 
-        out = torch.zeros_like(flat_x)
-        for expert_idx in range(self.num_experts):
-            token_pos, k_pos = torch.nonzero(selected_indices == expert_idx, as_tuple=True)
-            if token_pos.numel() == 0:
+        split_sizes = counts.tolist()
+        sorted_x = flat_x.index_select(0, sorted_tokens)
+        chunks_x = sorted_x.split(split_sizes, dim=0)
+        chunks_w = sorted_weights.split(split_sizes, dim=0)
+
+        out_chunks: list[Tensor] = []
+        active_tokens: list[Tensor] = []
+        token_chunks = sorted_tokens.split(split_sizes, dim=0)
+        for expert_idx, count in enumerate(split_sizes):
+            if count == 0:
                 continue
-            expert_out = self.experts[expert_idx](flat_x[token_pos])
-            weights = selected_weights[token_pos, k_pos].to(expert_out.dtype).unsqueeze(-1)
-            out.index_add_(0, token_pos, (expert_out * weights).to(out.dtype))
+            expert_out = self.experts[expert_idx](chunks_x[expert_idx])
+            weights = chunks_w[expert_idx].to(expert_out.dtype).unsqueeze(-1)
+            out_chunks.append((expert_out * weights).to(flat_x.dtype))
+            active_tokens.append(token_chunks[expert_idx])
+
+        out = torch.zeros_like(flat_x)
+        if out_chunks:
+            out.index_add_(0, torch.cat(active_tokens, dim=0), torch.cat(out_chunks, dim=0))
 
         return out.reshape(orig_shape), z_loss
 

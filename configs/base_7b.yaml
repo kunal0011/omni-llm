@@ -123,19 +123,22 @@ profiles:
     compile: false
     dtype: bfloat16
     target_vram_gb: 36
+    compute_units_per_hour: 5.3
   a100_80gb:
     micro_batch_size: 8
     grad_accum_steps: 16
     seq_len: 2048
     gradient_checkpointing: true
-    compile: true
+    compile: false
     dtype: bfloat16
     target_vram_gb: 72
+    compute_units_per_hour: 7.3
   h100_80gb:
     micro_batch_size: 16
     grad_accum_steps: 8
     seq_len: 2048
     gradient_checkpointing: true
-    compile: true
+    compile: false
     dtype: bfloat16
     target_vram_gb: 72
+    compute_units_per_hour: 11.7
