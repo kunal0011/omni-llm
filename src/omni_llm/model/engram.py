@@ -476,9 +476,12 @@ class EngramMemoryModule(nn.Module):
             raise ValueError(
                 f"Expected 1D canonical_map, got shape {tuple(canonical_map.shape)}"
             )
-        self.canonical_id = canonical_map.detach().to(
-            device=self.canonical_id.device, dtype=torch.int32
-        ).contiguous()
+        self.canonical_id = (
+            canonical_map.detach()
+            .to(device=self.canonical_id.device, dtype=torch.int32)
+            .contiguous()
+            .clone()
+        )
 
     def clear_grad_queues(self) -> None:
         for queue in self.sparse_grad_queues:

@@ -316,3 +316,36 @@ def test_sparse_grad_queues_populate_when_hidden_requires_grad_false() -> None:
     assert h.grad is None
     assert all(len(q) == 1 for q in module.sparse_grad_queues)
     assert all(q[0][1].dtype == torch.float32 and torch.isfinite(q[0][1]).all() for q in module.sparse_grad_queues)
+
+
+def test_install_canonical_vocab_map_clones_per_engram_layer_for_safetensors(tmp_path) -> None:
+    from safetensors.torch import save_file
+    from omni_llm.model.engram import install_canonical_vocab_map
+    from omni_llm.model.modeling_omni import OmniForCausalLM
+
+    cfg = _tiny_engram_config()
+    cfg.num_prelude_layers = 2
+    cfg.engram_layers = [0, 1]
+    cfg.engram_table_sizes = [257, 263, 269, 271, 277, 281, 283, 293, 307, 311, 313, 317, 331, 337, 347, 349]
+    cfg.engram_hash_multipliers = [2 * i + 101 for i in range(16)]
+    model = OmniForCausalLM(cfg)
+
+    class _FakeTokenizer:
+        pad_token_id = 0
+
+        def get_vocab(self):
+            return {"hello": 1, " Hello": 2, "world": 3}
+
+    assert install_canonical_vocab_map(model, _FakeTokenizer()) is True
+    mods = model.engram_modules()
+    assert len(mods) == 2
+    assert mods[0].canonical_id.data_ptr() != mods[1].canonical_id.data_ptr()
+    assert torch.equal(mods[0].canonical_id, mods[1].canonical_id)
+    save_file(
+        {
+            "layers.0.engram.canonical_id": mods[0].canonical_id,
+            "layers.1.engram.canonical_id": mods[1].canonical_id,
+        },
+        str(tmp_path / "canon.safetensors"),
+        metadata={"format": "pt"},
+    )
