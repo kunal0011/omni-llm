@@ -506,10 +506,8 @@ class OmniForCausalLM(PreTrainedModel, GenerationMixin):
                     end = min(start + chunk_size, n_shift)
                     h_c = shift_hidden[start:end]
                     l_c = shift_labels[start:end]
-                    if self.gradient_checkpointing:
-                        total_ce = total_ce + checkpoint(_ce_chunk, h_c, l_c, lm_head_weight, use_reentrant=False)  # type: ignore[operator]
-                    else:
-                        total_ce = total_ce + _ce_chunk(h_c, l_c, lm_head_weight)
+                    # Always checkpoint each CE chunk so all [B, T, V] fp32 logits are never retained simultaneously.
+                    total_ce = total_ce + checkpoint(_ce_chunk, h_c, l_c, lm_head_weight, use_reentrant=False)  # type: ignore[operator]
                 lm_loss = total_ce / valid_count.to(dtype=torch.float32)
             else:
                 lm_loss = (shift_hidden.sum() + self.lm_head.weight.sum()) * 0.0
