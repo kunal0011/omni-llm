@@ -1150,7 +1150,21 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        rc = int(args.func(args))
+    except Exception as exc:
+        if argv is None:
+            print(f"[omni-llm] ERROR: {exc}", file=sys.stderr, flush=True)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
+        raise
+    if argv is None:
+        # Guard against hung HF streaming/aiohttp daemon threads deadlocking interpreter exit.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(rc)
+    return rc
 
 
 if __name__ == "__main__":

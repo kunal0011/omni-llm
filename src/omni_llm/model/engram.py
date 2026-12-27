@@ -264,17 +264,14 @@ class BatchedHostOffloadedEmbeddingFn(torch.autograd.Function):
         orig_shape = hash_indices_list[0].shape
         embed_dim = master_tables[0].shape[1]
 
-        unique_idxs: list[Tensor] = []
-        inverses: list[Tensor] = []
+        flat_idxs: list[Tensor] = []
         row_chunks: list[Tensor] = []
 
+        # Avoid 8 expensive CPU torch.unique sorts on every forward when table size >> batch tokens.
         for t in range(num_tables):
             flat_idx_cpu = hash_indices_list[t].detach().reshape(-1).to(device="cpu", dtype=torch.int64)
-            u_idx, inv = torch.unique(flat_idx_cpu, return_inverse=True)
-            unique_idxs.append(u_idx)
-            inverses.append(inv)
-            u_rows = master_tables[t].index_select(0, u_idx).to(dtype=target_dtype)
-            row_chunks.append(u_rows.index_select(0, inv))
+            flat_idxs.append(flat_idx_cpu)
+            row_chunks.append(master_tables[t].index_select(0, flat_idx_cpu).to(dtype=target_dtype))
 
         cat_cpu = torch.cat(row_chunks, dim=-1).contiguous()
         if target_device.type == "cuda":
@@ -282,8 +279,7 @@ class BatchedHostOffloadedEmbeddingFn(torch.autograd.Function):
         else:
             out_dev = cat_cpu.to(device=target_device)
 
-        ctx.unique_idxs = unique_idxs
-        ctx.inverses = inverses
+        ctx.flat_idxs = flat_idxs
         ctx.grad_queues = grad_queues
         ctx.embed_dim = embed_dim
         ctx.num_tables = num_tables
@@ -300,8 +296,7 @@ class BatchedHostOffloadedEmbeddingFn(torch.autograd.Function):
                 grad_cpu = grad_cpu.to("cpu", non_blocking=False)
             head_grads = grad_cpu.split(ctx.embed_dim, dim=-1)
             for t in range(ctx.num_tables):
-                u_idx = ctx.unique_idxs[t]
-                inv = ctx.inverses[t]
+                u_idx, inv = torch.unique(ctx.flat_idxs[t], return_inverse=True)
                 u_grad = torch.zeros((int(u_idx.numel()), ctx.embed_dim), dtype=torch.float32)
                 u_grad.index_add_(0, inv, head_grads[t])
                 ctx.grad_queues[t].append((u_idx, u_grad))

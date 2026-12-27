@@ -472,22 +472,62 @@ class OmniForCausalLM(PreTrainedModel, GenerationMixin):
             total_z_loss = total_z_loss + z_loss
 
         hidden_states = self.norm(hidden_states)
-        logits = self.lm_head(hidden_states)
 
         lm_loss: Tensor | None = None
         loss: Tensor | None = None
-        if labels is not None:
-            shift_logits = logits[:, :-1, :].contiguous().float()
-            shift_labels = labels[:, 1:].contiguous()
-            if (shift_labels != -100).any():
-                lm_loss = F.cross_entropy(
-                    shift_logits.view(-1, shift_logits.size(-1)),
-                    shift_labels.view(-1),
-                    ignore_index=-100,
-                )
+        logits: Tensor | None = None
+
+        # Chunked lm_head + cross-entropy avoids materializing [B, T, V] fp32 logits (~25 GB at 8x2048x152k).
+        num_tokens = hidden_states.shape[0] * hidden_states.shape[1]
+        use_chunked_ce = (
+            labels is not None
+            and return_dict
+            and self.training
+            and num_tokens > 1024
+        )
+
+        if use_chunked_ce:
+            assert labels is not None
+            shift_hidden = hidden_states[:, :-1, :].reshape(-1, hidden_states.size(-1))
+            shift_labels = labels[:, 1:].reshape(-1)
+            valid_mask = shift_labels != -100
+            valid_count = valid_mask.sum()
+            if bool((valid_count > 0).item()):
+                chunk_size = 1024
+                n_shift = shift_hidden.shape[0]
+                lm_head_weight = self.lm_head.weight
+
+                def _ce_chunk(h_c: Tensor, l_c: Tensor, w: Tensor) -> Tensor:
+                    lg = F.linear(h_c, w).float()
+                    return F.cross_entropy(lg, l_c, ignore_index=-100, reduction="sum")
+
+                total_ce = shift_hidden.new_zeros((), dtype=torch.float32)
+                for start in range(0, n_shift, chunk_size):
+                    end = min(start + chunk_size, n_shift)
+                    h_c = shift_hidden[start:end]
+                    l_c = shift_labels[start:end]
+                    if self.gradient_checkpointing:
+                        total_ce = total_ce + checkpoint(_ce_chunk, h_c, l_c, lm_head_weight, use_reentrant=False)  # type: ignore[operator]
+                    else:
+                        total_ce = total_ce + _ce_chunk(h_c, l_c, lm_head_weight)
+                lm_loss = total_ce / valid_count.to(dtype=torch.float32)
             else:
-                lm_loss = shift_logits.sum() * 0.0
+                lm_loss = (shift_hidden.sum() + self.lm_head.weight.sum()) * 0.0
             loss = lm_loss + total_z_loss.to(lm_loss.dtype)
+        else:
+            logits = self.lm_head(hidden_states)
+            if labels is not None:
+                shift_logits = logits[:, :-1, :].contiguous().float()
+                shift_labels = labels[:, 1:].contiguous()
+                if (shift_labels != -100).any():
+                    lm_loss = F.cross_entropy(
+                        shift_logits.view(-1, shift_logits.size(-1)),
+                        shift_labels.view(-1),
+                        ignore_index=-100,
+                    )
+                else:
+                    lm_loss = shift_logits.sum() * 0.0
+                loss = lm_loss + total_z_loss.to(lm_loss.dtype)
 
         if not return_dict:
             if loss is None:

@@ -128,7 +128,7 @@ profiles:
     micro_batch_size: 8
     grad_accum_steps: 16
     seq_len: 2048
-    gradient_checkpointing: true
+    gradient_checkpointing: false
     compile: false
     dtype: bfloat16
     target_vram_gb: 72
@@ -137,7 +137,7 @@ profiles:
     micro_batch_size: 16
     grad_accum_steps: 8
     seq_len: 2048
-    gradient_checkpointing: true
+    gradient_checkpointing: false
     compile: false
     dtype: bfloat16
     target_vram_gb: 72
