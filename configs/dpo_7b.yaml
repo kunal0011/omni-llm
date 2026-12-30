@@ -43,10 +43,10 @@ profiles:
     grad_accum_steps: 8
     seq_len: 2048
     gradient_checkpointing: true
-    compile: true
+    compile: false
   h100_80gb:
     micro_batch_size: 8
     grad_accum_steps: 4
     seq_len: 2048
     gradient_checkpointing: true
-    compile: true
+    compile: false

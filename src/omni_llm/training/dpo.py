@@ -296,6 +296,7 @@ def run_dpo(
 
     model.train()
     while step < total_steps and stopped_reason != "max_wall_minutes":
+        step_start = time.monotonic()
         if (
             max_wall_minutes is not None
             and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0
@@ -384,6 +385,14 @@ def run_dpo(
         loss_history.append(total_val)
         reward_margin_history.append(margin_val)
         step += 1
+
+        if step == start_step + 1 or step % 10 == 0 or step == total_steps:
+            print(
+                f"[dpo] step={step}/{total_steps} loss={total_val:.4f} "
+                f"dpo={dpo_val:.4f} margin={margin_val:.4f} "
+                f"dt={time.monotonic() - step_start:.1f}s",
+                flush=True,
+            )
 
         if save_every is not None and save_every > 0 and step % int(save_every) == 0:
             saved = save_atomic_checkpoint(

@@ -74,11 +74,11 @@ profiles:
     group_size: 8
     num_loops: 3
     gradient_checkpointing: true
-    compile: true
+    compile: false
   h100_80gb:
     micro_batch_size: 4
     grad_accum_steps: 4
     group_size: 8
     num_loops: 3
     gradient_checkpointing: true
-    compile: true
+    compile: false

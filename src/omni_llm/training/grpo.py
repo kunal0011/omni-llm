@@ -197,6 +197,7 @@ def run_grpo(
 
     step = start_step
     while step < total_steps:
+        step_start = time.monotonic()
         if (
             max_wall_minutes is not None
             and (time.monotonic() - wall_start) >= float(max_wall_minutes) * 60.0
@@ -368,6 +369,14 @@ def run_grpo(
         reward_history.append(mean_reward)
         kl_history.append(kl_val)
         step += 1
+
+        if step == start_step + 1 or step % 5 == 0 or step == total_steps:
+            print(
+                f"[grpo] step={step}/{total_steps} loops={int(num_loops)} loss={loss_val:.4f} "
+                f"reward={mean_reward:.4f} kl={kl_val:.4f} "
+                f"dt={time.monotonic() - step_start:.1f}s",
+                flush=True,
+            )
 
         if save_every is not None and save_every > 0 and step % int(save_every) == 0:
             saved = save_atomic_checkpoint(
