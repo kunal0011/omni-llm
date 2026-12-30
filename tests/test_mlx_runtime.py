@@ -273,3 +273,38 @@ def test_mlx_cli_subcommands_parse() -> None:
         ["mlx-generate", "--bundle-dir", "/tmp/b", "--tokenizer", "/tmp/t", "--prompt", "hello", "--num-loops", "3"]
     )
     assert a3.command == "mlx-generate" and a3.num_loops == 3
+
+
+@pytest.mark.parametrize("seq_len", [8, 64])
+def test_mlx_quantized_checkpointed_lora_all_adapters_receive_grads(tmp_path: Path, seq_len: int) -> None:
+    """Regression test: every trainable lora_b must become nonzero with 4-bit bundle + mx.checkpoint."""
+    _, ckpt_dir = _make_tiny_pt_ckpt(tmp_path)
+    bundle_dir = export_mlx_bundle(ckpt_dir, tmp_path / "mlx_q4_bundle", bits=4, engram_bits=8)
+
+    mlx_model = MlxOmniForCausalLM.from_mlx_bundle(bundle_dir, gradient_checkpointing=True)
+    lora_meta = apply_lora(mlx_model, rank=4, alpha=8.0, train_loop_and_router=True)
+    assert lora_meta["trainable_params"] > 0
+
+    ids = [(i * 7 + 3) % mlx_model.config.vocab_size for i in range(seq_len)]
+    batches = [{"input_ids": ids, "labels": ids} for _ in range(2)]
+    adapter_dir = tmp_path / "q4_adapter"
+    summary = run_mlx_lm_train(
+        mlx_model,
+        batches,
+        adapter_dir,
+        max_steps=2,
+        stage="sft",
+        num_loops=3,
+        lr=1e-2,
+        log_every=0,
+        chunk_size=16,
+        lora_meta=lora_meta,
+    )
+    assert summary["step"] == 2
+    assert all(np.isfinite(x) for x in summary["loss_history"])
+
+    saved = mx.load(str(adapter_dir / "adapters.safetensors"))
+    lora_b_keys = sorted(k for k in saved.keys() if k.endswith(".lora_b"))
+    assert len(lora_b_keys) > 0
+    zero_keys = [k for k in lora_b_keys if float(mx.max(mx.abs(saved[k])).item()) == 0.0]
+    assert not zero_keys, f"Zero lora_b tensors after checkpointed QLoRA training: {zero_keys}"

@@ -298,6 +298,8 @@ class MlxHybridGQAAttention(nn.Module):
         attention_mask: mx.array | None = None,
         kv_cache: MlxLogicalKVCache | None = None,
         logical_layer_idx: int | None = None,
+        *,
+        training: bool = False,
     ) -> mx.array:
         bsz, q_len, _ = hidden_states.shape
 
@@ -319,7 +321,30 @@ class MlxHybridGQAAttention(nn.Module):
             k, v = kv_cache.update(cache_idx, k, v)
 
         kv_len = k.shape[-2]
-        if self.sliding_window_size is None and q_offset == 0 and attention_mask is None and q_len == kv_len:
+        if training and (q_len < 64 or kv_len < 64):
+            # MLX fast SDPA vector kernels do not emit logsumexp required for VJP on short seqs.
+            if self.num_kv_groups > 1:
+                k_rep = mx.repeat(k, self.num_kv_groups, axis=1)
+                v_rep = mx.repeat(v, self.num_kv_groups, axis=1)
+            else:
+                k_rep, v_rep = k, v
+            mask = _build_causal_swa_mask(
+                q_len=q_len,
+                kv_len=kv_len,
+                window_size=self.sliding_window_size,
+                q_offset=q_offset,
+                dtype=q.dtype,
+            )
+            if attention_mask is not None:
+                if attention_mask.ndim == 2:
+                    valid = attention_mask.astype(mx.bool_)[:, None, None, :]
+                    mask = mx.where(valid, mask, -1e9 if q.dtype == mx.float32 else -1e4)
+                else:
+                    mask = mask + attention_mask.astype(q.dtype)
+            scores = mx.matmul(q, k_rep.swapaxes(-2, -1)) * self.scale + mask
+            probs = mx.softmax(scores.astype(mx.float32), axis=-1).astype(q.dtype)
+            attn_out = mx.matmul(probs, v_rep)
+        elif self.sliding_window_size is None and q_offset == 0 and attention_mask is None and q_len == kv_len:
             attn_out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask="causal")
         elif self.sliding_window_size is None and q_len == 1 and q_offset == kv_len - 1 and attention_mask is None:
             attn_out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=None)
@@ -361,6 +386,29 @@ class MlxSwiGLUExpert(nn.Module):
         return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+class _StackedExpertCache:
+    """Non-parameter holder for stacked MoE weights used by fused gather_qmm/gather_mm."""
+
+    def __init__(self, experts: list[MlxSwiGLUExpert]) -> None:
+        self.is_quantized = bool(experts[0].gate_proj.is_quantized)
+        if self.is_quantized:
+            self.group_size = int(experts[0].gate_proj.group_size)
+            self.bits = int(experts[0].gate_proj.bits)
+            self.gate_w = mx.stop_gradient(mx.stack([e.gate_proj.weight for e in experts], axis=0))
+            self.gate_s = mx.stop_gradient(mx.stack([e.gate_proj.scales for e in experts], axis=0))
+            self.gate_b = mx.stop_gradient(mx.stack([e.gate_proj.biases for e in experts], axis=0))
+            self.up_w = mx.stop_gradient(mx.stack([e.up_proj.weight for e in experts], axis=0))
+            self.up_s = mx.stop_gradient(mx.stack([e.up_proj.scales for e in experts], axis=0))
+            self.up_b = mx.stop_gradient(mx.stack([e.up_proj.biases for e in experts], axis=0))
+            self.down_w = mx.stop_gradient(mx.stack([e.down_proj.weight for e in experts], axis=0))
+            self.down_s = mx.stop_gradient(mx.stack([e.down_proj.scales for e in experts], axis=0))
+            self.down_b = mx.stop_gradient(mx.stack([e.down_proj.biases for e in experts], axis=0))
+        else:
+            self.gate_w_t = mx.stop_gradient(mx.stack([e.gate_proj.weight.T for e in experts], axis=0))
+            self.up_w_t = mx.stop_gradient(mx.stack([e.up_proj.weight.T for e in experts], axis=0))
+            self.down_w_t = mx.stop_gradient(mx.stack([e.down_proj.weight.T for e in experts], axis=0))
+
+
 class MlxPairedSparseMoE(nn.Module):
     """Paired Group A/B (or global top-k) Sparse MoE with per-loop aux-loss-free bias."""
 
@@ -386,6 +434,32 @@ class MlxPairedSparseMoE(nn.Module):
         self.experts = experts
         self.gate_scale = gate_scale
         self.expert_bias = expert_bias
+        self._cache_holder: list[_StackedExpertCache] = []
+
+    def invalidate_expert_cache(self) -> None:
+        self._cache_holder.clear()
+
+    def _can_use_fused_gather(self) -> bool:
+        if not self.experts:
+            return False
+        g0 = self.experts[0].gate_proj
+        if not isinstance(g0, MlxLinearOrQuantized):
+            return False
+        q = g0.is_quantized
+        return all(
+            isinstance(e.gate_proj, MlxLinearOrQuantized)
+            and isinstance(e.up_proj, MlxLinearOrQuantized)
+            and isinstance(e.down_proj, MlxLinearOrQuantized)
+            and e.gate_proj.is_quantized == q
+            and e.up_proj.is_quantized == q
+            and e.down_proj.is_quantized == q
+            for e in self.experts
+        )
+
+    def _get_expert_cache(self) -> _StackedExpertCache:
+        if not self._cache_holder:
+            self._cache_holder.append(_StackedExpertCache(self.experts))
+        return self._cache_holder[0]
 
     def __call__(
         self,
@@ -422,6 +496,52 @@ class MlxPairedSparseMoE(nn.Module):
                 float(self.top_k) * probs - 1.0
             )
 
+        if self._can_use_fused_gather():
+            cache = self._get_expert_cache()
+            idx_u32 = mx.stop_gradient(selected_indices.astype(mx.uint32))
+            x_in = flat_x[:, None, None, :]
+            if cache.is_quantized:
+                g = mx.gather_qmm(
+                    x_in,
+                    cache.gate_w,
+                    cache.gate_s,
+                    cache.gate_b,
+                    rhs_indices=idx_u32,
+                    transpose=True,
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                )
+                u = mx.gather_qmm(
+                    x_in,
+                    cache.up_w,
+                    cache.up_s,
+                    cache.up_b,
+                    rhs_indices=idx_u32,
+                    transpose=True,
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                )
+                y = mx.gather_qmm(
+                    nn.silu(g) * u,
+                    cache.down_w,
+                    cache.down_s,
+                    cache.down_b,
+                    rhs_indices=idx_u32,
+                    transpose=True,
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                )
+            else:
+                dt = flat_x.dtype
+                gw = cache.gate_w_t.astype(dt) if cache.gate_w_t.dtype != dt else cache.gate_w_t
+                uw = cache.up_w_t.astype(dt) if cache.up_w_t.dtype != dt else cache.up_w_t
+                dw = cache.down_w_t.astype(dt) if cache.down_w_t.dtype != dt else cache.down_w_t
+                g = mx.gather_mm(x_in, gw, rhs_indices=idx_u32)
+                u = mx.gather_mm(x_in, uw, rhs_indices=idx_u32)
+                y = mx.gather_mm(nn.silu(g) * u, dw, rhs_indices=idx_u32)
+            out = mx.sum(y.squeeze(2) * selected_weights[..., None].astype(y.dtype), axis=1).astype(flat_x.dtype)
+            return out.reshape(orig_shape), z_loss
+
         out = mx.zeros_like(flat_x)
         if not training:
             sel_np = np.asarray(selected_indices)
@@ -439,7 +559,7 @@ class MlxPairedSparseMoE(nn.Module):
                 y_e = (self.experts[e_idx](x_e) * w_e).astype(flat_x.dtype)
                 out = out.at[tok_idx].add(y_e)
         else:
-            # Pure graph-traceable dispatch compatible with mx.grad and mx.checkpoint.
+            # Pure graph-traceable fallback when LoRA adapters are attached directly to experts.
             for e_idx in range(self.num_experts):
                 mask_e = selected_indices == e_idx
                 w_e = mx.sum(mx.where(mask_e, selected_weights, 0.0), axis=-1, keepdims=True).astype(flat_x.dtype)
@@ -620,6 +740,7 @@ class MlxOmniDecoderLayer(nn.Module):
             attention_mask=attention_mask,
             kv_cache=kv_cache,
             logical_layer_idx=logical_layer_idx,
+            training=training,
         )
         hidden_states = residual + attn_out
 
@@ -700,7 +821,8 @@ class MlxOmniForCausalLM(nn.Module):
         ) -> tuple[mx.array, mx.array]:
             layer_hashes = None if engram_hashes is None else engram_hashes.get(layer.layer_idx)
             if use_ckpt:
-                def _wrapped(h_in: mx.array) -> tuple[mx.array, mx.array]:
+                def _wrapped(params: dict[str, Any], h_in: mx.array) -> tuple[mx.array, mx.array]:
+                    layer.update(params)
                     return layer(
                         h_in,
                         input_ids=None,
@@ -712,7 +834,7 @@ class MlxOmniForCausalLM(nn.Module):
                         loop_idx=k_idx,
                         training=True,
                     )
-                return mx.checkpoint(_wrapped)(h)
+                return mx.checkpoint(_wrapped)(layer.trainable_parameters(), h)
             return layer(
                 h,
                 input_ids=input_ids if past_key_values is not None or layer_hashes is None else None,

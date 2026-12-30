@@ -86,6 +86,7 @@ def apply_lora(
         if "router" in targets and isinstance(layer.mlp.router, MlxLinearOrQuantized):
             layer.mlp.router = MlxLoRALinear(layer.mlp.router, rank=rank, alpha=alpha)
             adapted_paths.append(f"layers.{idx}.mlp.router")
+        adapted_expert = False
         for e_idx, expert in enumerate(layer.mlp.experts):
             for attr in ("gate_proj", "up_proj", "down_proj"):
                 if attr in targets:
@@ -93,6 +94,9 @@ def apply_lora(
                     if isinstance(mod, MlxLinearOrQuantized):
                         setattr(expert, attr, MlxLoRALinear(mod, rank=rank, alpha=alpha))
                         adapted_paths.append(f"layers.{idx}.mlp.experts.{e_idx}.{attr}")
+                        adapted_expert = True
+        if adapted_expert:
+            layer.mlp.invalidate_expert_cache()
 
     # Freeze everything first, then unfreeze strictly LoRA matrices (+ optional tiny scalars).
     model.freeze()
