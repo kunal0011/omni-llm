@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +36,18 @@ _ARCH_MANIFEST_KEYS: tuple[str, ...] = (
     "engram_heads_per_order",
     "engram_dim",
     "engram_table_sizes",
+    "engram_hash_multipliers",
     "engram_conv_kernel",
     "tie_word_embeddings",
+)
+
+_TOKENIZER_FILES: tuple[str, ...] = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "chat_template.jinja",
 )
 
 
@@ -209,6 +220,12 @@ def export_mlx_bundle(
     )
 
     backbone_result = _try_quantize_mlx_backbone(ckpt_path, out_path, bits=bits)
+
+    shutil.copy2(config_path, out_path / "config.json")
+    for tok_file in _TOKENIZER_FILES:
+        src = ckpt_path / tok_file
+        if src.is_file():
+            shutil.copy2(src, out_path / tok_file)
 
     architecture = {key: config_data[key] for key in _ARCH_MANIFEST_KEYS if key in config_data}
     manifest: dict[str, Any] = {

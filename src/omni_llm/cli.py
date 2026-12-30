@@ -1016,6 +1016,176 @@ def _cmd_export_mlx(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mlx_train(args: argparse.Namespace) -> int:
+    from omni_llm.data.streaming import MixedStreamingLoader, get_stage_specs
+    from omni_llm.export.mlx_runtime import MlxOmniForCausalLM
+    from omni_llm.training.mlx_train import (
+        DEFAULT_LORA_TARGETS,
+        apply_lora,
+        load_lora_adapters,
+        run_mlx_dpo,
+        run_mlx_grpo,
+        run_mlx_lm_train,
+    )
+
+    bundle_dir = Path(args.bundle_dir)
+    if (bundle_dir / "mlx_manifest.json").is_file():
+        model = MlxOmniForCausalLM.from_mlx_bundle(
+            bundle_dir,
+            gradient_checkpointing=bool(args.grad_checkpoint),
+        )
+    else:
+        model = MlxOmniForCausalLM.from_pytorch_checkpoint(
+            bundle_dir,
+            dtype=args.dtype,
+            gradient_checkpointing=bool(args.grad_checkpoint),
+        )
+
+    targets = (
+        tuple(t.strip() for t in str(args.lora_targets).split(",") if t.strip())
+        if args.lora_targets
+        else DEFAULT_LORA_TARGETS
+    )
+    lora_meta = apply_lora(
+        model,
+        rank=int(args.lora_rank),
+        alpha=float(args.lora_alpha),
+        target_modules=targets,
+        train_loop_and_router=not bool(args.no_train_scalars),
+    )
+    start_step = 0
+    if args.resume_adapter:
+        resumed = load_lora_adapters(model, Path(args.resume_adapter))
+        start_step = int(resumed.get("step", 0))
+
+    print(
+        f"[mlx] loaded {bundle_dir} | stage={args.stage} | "
+        f"trainable_params={lora_meta['trainable_params']:,} | start_step={start_step}",
+        flush=True,
+    )
+
+    tok_ref = args.tokenizer or str(bundle_dir)
+    tokenizer = _load_tokenizer(tok_ref)
+    out_dir = Path(args.output_dir)
+
+    if args.stage in ("pretrain", "sft"):
+        specs = get_stage_specs(args.stage)
+        loader = MixedStreamingLoader(
+            specs=specs,
+            tokenizer=tokenizer,
+            seq_len=int(args.seq_len),
+            mcp_augment_prob=float(args.mcp_augment_prob),
+            cycle=True,
+        )
+        result = run_mlx_lm_train(
+            model=model,
+            train_iter=_BatchedStream(loader, int(args.micro_batch_size)),
+            output_dir=out_dir,
+            max_steps=int(args.max_steps),
+            stage=args.stage,
+            num_loops=int(args.num_loops),
+            lr=float(args.lr),
+            grad_accum_steps=int(args.grad_accum),
+            save_every=args.save_every,
+            log_every=int(args.log_every),
+            chunk_size=int(args.chunk_size),
+            lora_meta=lora_meta,
+            start_step=start_step,
+        )
+    elif args.stage == "dpo":
+        pairs = _iter_dpo_pairs(tokenizer, max_len=int(args.seq_len))
+        result = run_mlx_dpo(
+            model=model,
+            pairs_iter=pairs,
+            output_dir=out_dir,
+            max_steps=int(args.max_steps),
+            beta=float(args.beta),
+            num_loops=int(args.num_loops),
+            lr=float(args.lr),
+            grad_accum_steps=int(args.grad_accum),
+            save_every=args.save_every,
+            log_every=int(args.log_every),
+            lora_meta=lora_meta,
+            start_step=start_step,
+        )
+    else:
+        prompts = _iter_grpo_prompts(
+            tokenizer,
+            max_prompt_len=int(args.seq_len),
+            mcp_augment_prob=float(args.mcp_augment_prob),
+        )
+        result = run_mlx_grpo(
+            model=model,
+            prompts_iter=prompts,
+            output_dir=out_dir,
+            max_steps=int(args.max_steps),
+            group_size=int(args.group_size),
+            num_loops=int(args.num_loops),
+            max_new_tokens=int(args.max_new_tokens),
+            lr=float(args.lr),
+            tokenizer=tokenizer,
+            save_every=args.save_every,
+            log_every=int(args.log_every),
+            lora_meta=lora_meta,
+            start_step=start_step,
+        )
+
+    _write_json(out_dir / "train_summary.json", result)
+    print(json.dumps(result, indent=2, default=str))
+    return 0
+
+
+def _cmd_mlx_merge(args: argparse.Namespace) -> int:
+    from omni_llm.training.mlx_train import merge_lora_to_pytorch_checkpoint
+
+    out_dir = merge_lora_to_pytorch_checkpoint(
+        base_ckpt_dir=Path(args.base_ckpt_dir),
+        adapter_dir=Path(args.adapter_dir),
+        output_ckpt_dir=Path(args.output_dir),
+    )
+    print(f"Merged MLX LoRA adapters into PyTorch checkpoint at {out_dir}")
+    return 0
+
+
+def _cmd_mlx_generate(args: argparse.Namespace) -> int:
+    import numpy as np
+
+    from omni_llm.export.mlx_runtime import MlxOmniForCausalLM
+    from omni_llm.training.mlx_train import apply_lora, load_lora_adapters
+
+    bundle_dir = Path(args.bundle_dir)
+    if (bundle_dir / "mlx_manifest.json").is_file():
+        model = MlxOmniForCausalLM.from_mlx_bundle(bundle_dir)
+    else:
+        model = MlxOmniForCausalLM.from_pytorch_checkpoint(bundle_dir, dtype=args.dtype)
+
+    if args.adapter_dir:
+        ad_cfg = json.loads((Path(args.adapter_dir) / "adapter_config.json").read_text(encoding="utf-8"))
+        apply_lora(
+            model,
+            rank=int(ad_cfg["rank"]),
+            alpha=float(ad_cfg["alpha"]),
+            target_modules=ad_cfg.get("target_modules", ("q_proj", "k_proj", "v_proj", "o_proj", "w_k", "w_v")),
+            train_loop_and_router=bool(ad_cfg.get("train_loop_and_router", True)),
+        )
+        load_lora_adapters(model, Path(args.adapter_dir))
+
+    tokenizer = _load_tokenizer(args.tokenizer or str(bundle_dir))
+    encoded = tokenizer.encode(args.prompt, add_special_tokens=True)
+    prompt_arr = np.array([encoded], dtype=np.int64)
+    gen = model.generate_tokens(
+        prompt_arr,
+        max_new_tokens=int(args.max_new_tokens),
+        num_loops=int(args.num_loops),
+        temperature=float(args.temperature),
+        top_p=float(args.top_p),
+        eos_token_id=getattr(tokenizer, "eos_token_id", None),
+    )
+    text = tokenizer.decode(gen[0].tolist(), skip_special_tokens=True)
+    print(text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="omni-llm",
@@ -1143,6 +1313,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_mlx.add_argument("--bits", type=int, choices=(4, 8), default=4)
     p_mlx.add_argument("--engram-bits", type=int, default=8)
     p_mlx.set_defaults(func=_cmd_export_mlx)
+
+    p_mtrain = sub.add_parser("mlx-train", help="Run QLoRA training locally on Apple Silicon MLX GPU")
+    p_mtrain.add_argument("--bundle-dir", required=True, help="MLX bundle dir or PyTorch checkpoint dir")
+    p_mtrain.add_argument("--stage", choices=("pretrain", "sft", "dpo", "grpo"), required=True)
+    p_mtrain.add_argument("--tokenizer", default=None)
+    p_mtrain.add_argument("--output-dir", required=True)
+    p_mtrain.add_argument("--max-steps", type=int, required=True)
+    p_mtrain.add_argument("--seq-len", type=int, default=1024)
+    p_mtrain.add_argument("--micro-batch-size", type=int, default=1)
+    p_mtrain.add_argument("--grad-accum", type=int, default=8)
+    p_mtrain.add_argument("--num-loops", type=int, default=3)
+    p_mtrain.add_argument("--lora-rank", type=int, default=16)
+    p_mtrain.add_argument("--lora-alpha", type=float, default=32.0)
+    p_mtrain.add_argument("--lora-targets", default=None, help="Comma-separated linear names")
+    p_mtrain.add_argument("--no-train-scalars", action="store_true")
+    p_mtrain.add_argument("--lr", type=float, default=1e-4)
+    p_mtrain.add_argument("--save-every", type=int, default=25)
+    p_mtrain.add_argument("--log-every", type=int, default=1)
+    p_mtrain.add_argument("--chunk-size", type=int, default=512)
+    p_mtrain.add_argument("--resume-adapter", default=None)
+    p_mtrain.add_argument("--grad-checkpoint", action="store_true", default=True)
+    p_mtrain.add_argument("--no-grad-checkpoint", action="store_false", dest="grad_checkpoint")
+    p_mtrain.add_argument("--mcp-augment-prob", type=float, default=0.25)
+    p_mtrain.add_argument("--beta", type=float, default=0.1)
+    p_mtrain.add_argument("--group-size", type=int, default=4)
+    p_mtrain.add_argument("--max-new-tokens", type=int, default=128)
+    p_mtrain.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="bfloat16")
+    p_mtrain.set_defaults(func=_cmd_mlx_train)
+
+    p_mmerge = sub.add_parser("mlx-merge", help="Merge MLX LoRA adapters back into a PyTorch checkpoint")
+    p_mmerge.add_argument("--base-ckpt-dir", required=True)
+    p_mmerge.add_argument("--adapter-dir", required=True)
+    p_mmerge.add_argument("--output-dir", required=True)
+    p_mmerge.set_defaults(func=_cmd_mlx_merge)
+
+    p_mgen = sub.add_parser("mlx-generate", help="Run local Apple Silicon MLX inference")
+    p_mgen.add_argument("--bundle-dir", required=True)
+    p_mgen.add_argument("--tokenizer", default=None)
+    p_mgen.add_argument("--prompt", required=True)
+    p_mgen.add_argument("--adapter-dir", default=None)
+    p_mgen.add_argument("--num-loops", type=int, default=3)
+    p_mgen.add_argument("--max-new-tokens", type=int, default=128)
+    p_mgen.add_argument("--temperature", type=float, default=0.0)
+    p_mgen.add_argument("--top-p", type=float, default=1.0)
+    p_mgen.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="bfloat16")
+    p_mgen.set_defaults(func=_cmd_mlx_generate)
 
     return parser
 
